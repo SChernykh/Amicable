@@ -101,6 +101,98 @@ static num64 GetRangesPrimeBound(const char* startFrom, const char* stopAt)
 	return (bound < SearchLimit::MainPrimeTableBound) ? bound : 0;
 }
 
+// Reads the numbers of the output file. Returns false after an error message if the file is damaged or can't be read.
+static bool ReadOutputFile(FILE* f, std::vector<num128>& numbers)
+{
+	numbers.clear();
+	if (!f)
+	{
+		std::cerr << "Error: the output file could not be opened" << std::endl;
+		return false;
+	}
+
+	// No number has more digits than the search limit
+	char limit_buf[40];
+	const size_t max_digits = strlen(itoa128(SearchLimit::value, limit_buf, sizeof(limit_buf)));
+
+	num128 m = 0;
+	size_t digits = 0;
+	num64 line = 1;
+	num64 offset = 0;
+	num64 zero_bytes = 0;
+	std::stringstream damage;
+
+	rewind(f);
+
+	char block[4096];
+	size_t n;
+	do
+	{
+		n = fread(block, 1, sizeof(block), f);
+		for (size_t i = 0; i < n; ++i, ++offset)
+		{
+			const char c = block[i];
+			if (c == '\0')
+			{
+				++zero_bytes;
+			}
+			if (!damage.str().empty())
+			{
+				// Only the zero bytes are counted after the first damaged place
+				continue;
+			}
+
+			const bool is_digit = (c >= '0') && (c <= '9');
+			if (is_digit && (digits < max_digits) && ((digits > 0) || (c != '0')))
+			{
+				m = m * 10 + static_cast<num64>(c - '0');
+				++digits;
+			}
+			else if ((c == '\n') && (digits > 0))
+			{
+				numbers.push_back(m);
+				m = 0;
+				digits = 0;
+				++line;
+			}
+			else
+			{
+				damage << "line " << line << ", offset " << offset << ": ";
+				if (is_digit)
+				{
+					damage << ((digits > 0) ? "too many digits" : "a number that starts with 0");
+				}
+				else if (c == '\n')
+				{
+					damage << "an empty line";
+				}
+				else
+				{
+					damage << "byte value " << static_cast<unsigned int>(static_cast<unsigned char>(c)) << " instead of a digit or a line end";
+				}
+			}
+		}
+	} while (n == sizeof(block));
+
+	if (ferror(f))
+	{
+		std::cerr << "Error: the output file could not be read" << std::endl;
+		numbers.clear();
+		return false;
+	}
+	if (damage.str().empty() && (digits > 0))
+	{
+		damage << "line " << line << ": no line end at the end of the file";
+	}
+	if (!damage.str().empty())
+	{
+		std::cerr << "Error: the output file is damaged (" << damage.str() << "; the file has " << offset << " bytes, " << zero_bytes << " of them zero)" << std::endl;
+		numbers.clear();
+		return false;
+	}
+	return true;
+}
+
 static void ParseList(const char* s, unsigned int* values, unsigned int maxCount, unsigned int& count)
 {
 	count = 0;
@@ -329,6 +421,15 @@ int main(int argc, char* argv[])
 	}
 
 	g_outputFile = boinc_fopen(resolved_name.c_str(), "ab+");
+	{
+		std::vector<num128> numbers;
+		if (!ReadOutputFile(g_outputFile, numbers))
+		{
+			boinc_finish(-1);
+			return -1;
+		}
+		fseek(g_outputFile, 0, SEEK_END);
+	}
 
 	bool cl_result;
 	bool retry = false;
@@ -353,22 +454,14 @@ int main(int argc, char* argv[])
 	}
 
 	// Now sort all numbers found so far
-	rewind(g_outputFile);
 	std::vector<num128> found_numbers;
-	while (!feof(g_outputFile))
-	{
-		char buf[32];
-		if (!fgets(buf, sizeof(buf), g_outputFile))
-		{
-			break;
-		}
-		const num128 m = atoi128(buf);
-		if (m != 0)
-		{
-			found_numbers.push_back(m);
-		}
-	}
+	const bool output_ok = ReadOutputFile(g_outputFile, found_numbers);
 	fclose(g_outputFile);
+	if (!output_ok)
+	{
+		boinc_finish(-1);
+		return -1;
+	}
 
 	std::sort(found_numbers.begin(), found_numbers.end());
 
