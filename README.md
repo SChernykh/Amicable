@@ -21,7 +21,8 @@ give sigma(N) = sigma(M0) * (p + 1) are checked exactly. Long ranges are shared 
 cost of the survivor checks, and ranges with a very narrow window also sieve the cofactors in a band (as in the OpenCL version).
 On x86-64 the hot loops have SSE2, AVX2 and AVX-512 versions, chosen at run time; ARM64 has NEON versions of the row scan and the
 inverses. On RISC-V (Linux) the same two use the vector extension when the CPU and the kernel have it, with vectors of any length;
-the program itself is built for the base instruction set (rv64gc) and runs without the extension. `AMICABLE_PORTABLE` selects the
+the program itself is built for the base instruction set (rv64gc) and runs without the extension. rv64gc has no bit scan
+instructions: the scans use those of Zbb when the CPU has them, portable code otherwise (both inline). `AMICABLE_PORTABLE` selects the
 portable code everywhere. The statistics of the sieve are printed to stderr at the end of a run.
 
 ## Command line options

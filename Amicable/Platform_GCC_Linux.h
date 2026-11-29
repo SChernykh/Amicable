@@ -34,6 +34,78 @@ template <typename T, num64 N> char(*ArraySizeHelper(T(&)[N]))[N];
 typedef unsigned long DWORD;
 typedef long long __int64;
 
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(__linux__)
+// The extensions that the CPUs and the kernel have (riscv_hwprobe: bit 2 = V, bit 4 = Zbb); 0 with a kernel before 6.4
+unsigned long long RiscvExtensions();
+#endif
+
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(__linux__) && !defined(__riscv_zbb)
+// A build without Zbb (rv64gc) has no bit scan instructions (the compiler calls a library function). The scans here are inline:
+// the Zbb instruction when the CPU has it (g_riscvZbb, set by Platform.cpp at the start), a multiplication and a table
+// otherwise. (mask != 0)
+#define AMICABLE_RISCV_BITSCAN 1
+extern bool g_riscvZbb;
+extern const unsigned char g_bitIndex[64]; // the index of a single bit b: g_bitIndex[(b * RISCV_DEBRUIJN) >> 58]
+#define RISCV_DEBRUIJN 0x03F79D71B4CB0A89ULL
+
+// (the assembler needs to know ".option arch")
+#if defined(__clang__) ? (__clang_major__ >= 18) : (__GNUC__ >= 14)
+#define AMICABLE_RISCV_ZBB_CODE 1
+#endif
+
+FORCEINLINE unsigned long RiscvBitScanForward(unsigned long long mask)
+{
+#ifdef AMICABLE_RISCV_ZBB_CODE
+	if (g_riscvZbb)
+	{
+		unsigned long index;
+		__asm__(".option push\n.option arch, +zbb\nctz %0, %1\n.option pop" : "=r"(index) : "r"(mask));
+		return index;
+	}
+#endif
+	return g_bitIndex[((mask & (0 - mask)) * RISCV_DEBRUIJN) >> 58];
+}
+
+FORCEINLINE unsigned long RiscvBitScanReverse(unsigned long long mask)
+{
+#ifdef AMICABLE_RISCV_ZBB_CODE
+	if (g_riscvZbb)
+	{
+		unsigned long zeros;
+		__asm__(".option push\n.option arch, +zbb\nclz %0, %1\n.option pop" : "=r"(zeros) : "r"(mask));
+		return 63 - zeros;
+	}
+#endif
+	// every bit below the highest one set, then the highest one alone
+	mask |= mask >> 1;
+	mask |= mask >> 2;
+	mask |= mask >> 4;
+	mask |= mask >> 8;
+	mask |= mask >> 16;
+	mask |= mask >> 32;
+	return g_bitIndex[((mask ^ (mask >> 1)) * RISCV_DEBRUIJN) >> 58];
+}
+
+FORCEINLINE void _BitScanReverse64(unsigned long* index, unsigned long long mask)
+{
+	*index = RiscvBitScanReverse(mask);
+}
+
+FORCEINLINE void _BitScanForward(unsigned long* index, unsigned int mask)
+{
+	*index = RiscvBitScanForward(mask);
+}
+
+FORCEINLINE void _BitScanReverse(unsigned long* index, unsigned int mask)
+{
+	*index = RiscvBitScanReverse(mask);
+}
+
+FORCEINLINE void _BitScanForward64(unsigned long* index, unsigned long long mask)
+{
+	*index = RiscvBitScanForward(mask);
+}
+#else
 FORCEINLINE void _BitScanReverse64(unsigned long* index, unsigned long long mask)
 {
 	*index = static_cast<unsigned long>(63 - __builtin_clzll(mask));
@@ -54,6 +126,7 @@ FORCEINLINE void _BitScanForward64(unsigned long* index, unsigned long long mask
 {
 	*index = static_cast<unsigned long>(__builtin_ctzll(mask));
 }
+#endif
 
 #endif
 

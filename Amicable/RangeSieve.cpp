@@ -27,8 +27,6 @@
 // (the program is built for the base instruction set: only the functions with this attribute use the vector extension)
 #include <riscv_vector.h>
 #include <sys/prctl.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 #define RANGE_SIEVE_TARGET_RVV __attribute__((target("arch=+v")))
 #endif
 
@@ -345,8 +343,7 @@ namespace
 	// The kernel reports the ratified vector extension (1.0) with riscv_hwprobe (Linux 6.5); a process can have it switched off
 	bool HasRVV()
 	{
-		struct { long long key; unsigned long long value; } probe = { 4, 0 }; // RISCV_HWPROBE_KEY_IMA_EXT_0
-		if ((syscall(258, &probe, 1UL, 0UL, nullptr, 0U) != 0) || (probe.key != 4) || !(probe.value & 4)) // riscv_hwprobe, IMA_V
+		if (!(RiscvExtensions() & 4))
 		{
 			return false;
 		}
@@ -2460,6 +2457,9 @@ void RangeSieveLastCall(int& tier, double& checkShare)
 
 void RangeSievePrintStats()
 {
+#ifdef AMICABLE_RISCV_BITSCAN
+	std::cerr << "Bit scans: " << (g_riscvZbb ? "Zbb instructions" : "portable code") << std::endl;
+#endif
 #if AMICABLE_RVV
 	if (g_rvv)
 	{
