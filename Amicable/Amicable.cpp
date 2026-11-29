@@ -312,6 +312,12 @@ int main(int argc, char* argv[])
 			g_RangeSieveLayout = atoi(argv[++i]);
 		}
 
+		// testing: the entries per row of the range sieve (6144 or 8192)
+		if ((strcmp(argv[i], "/sieve_row") == 0) && (i + 1 < argc))
+		{
+			g_RangeSieveRow = atoi(argv[++i]);
+		}
+
 		// testing: force the depth tier of the range sieve (0..5)
 		if ((strcmp(argv[i], "/sieve_tier") == 0) && (i + 1 < argc))
 		{

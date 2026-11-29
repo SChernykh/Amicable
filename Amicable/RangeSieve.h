@@ -23,6 +23,8 @@ extern bool g_UseRangeSieve;
 extern int g_RangeSieveTierOverride;
 // the layout of the range sieve: -1 = by the length of the range, 30 = the 30-wheel, 210 = the 210-wheel (6 sub-sieves by p mod 7)
 extern int g_RangeSieveLayout;
+// the entries per row of the range sieve: -1 = by the L1 data cache (RangeSieveInit sets the size it uses), 6144 or 8192
+extern int g_RangeSieveRow;
 // the vector code of the scan: -1 = the best one of the CPU (RangeSieveInit sets the level it uses), 0 = SSE2, 1 = AVX2, 2 = AVX-512
 extern int g_RangeSieveScanLevel;
 // the deepest tier (0..5: Q = 1021, 2039, 4093, 8191, 16381, 32749) for the ranges of each class of the window height W (below 1e-4,

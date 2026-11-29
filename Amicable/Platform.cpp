@@ -69,3 +69,152 @@ bool g_riscvZbb = false;
 #endif
 
 #endif
+
+#ifdef __linux__
+#include <stdio.h>
+#include <unistd.h>
+#endif
+#if defined(_WIN32)
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__x86_64__)
+#include <cpuid.h>
+
+namespace
+{
+	// The L1 data cache of the CPU that runs this thread (CPUID leaf 4, AMD: leaf 0x8000001D in the same format, or leaf 0x80000005)
+	unsigned int L1DataCacheCPUID()
+	{
+		unsigned int a = 0, b = 0, c = 0, d = 0;
+		for (const unsigned int leaf : { 4U, 0x8000001DU })
+		{
+			if (__get_cpuid_max(leaf & 0x80000000U, nullptr) < leaf)
+			{
+				continue;
+			}
+			for (unsigned int i = 0; i < 16; ++i)
+			{
+				__cpuid_count(leaf, i, a, b, c, d);
+				const unsigned int type = a & 31; // 1 = data, 3 = unified
+				if (type == 0)
+				{
+					break;
+				}
+				if (((type == 1) || (type == 3)) && (((a >> 5) & 7) == 1))
+				{
+					// ways * partitions * line size * sets
+					return ((b >> 22) + 1) * (((b >> 12) & 1023) + 1) * ((b & 4095) + 1) * (c + 1);
+				}
+			}
+		}
+		if (__get_cpuid_max(0x80000000U, nullptr) >= 0x80000005U)
+		{
+			__cpuid(0x80000005U, a, b, c, d);
+			return (c >> 24) * 1024;
+		}
+		return 0;
+	}
+}
+#endif
+
+unsigned int L1DataCacheSize()
+{
+#if defined(_WIN32)
+	// (the caches of the processor group of this thread)
+	DWORD bytes = 0;
+	GetLogicalProcessorInformation(nullptr, &bytes);
+	std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> info(bytes / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION) + 1);
+	bytes = static_cast<DWORD>(info.size() * sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION));
+	if (!GetLogicalProcessorInformation(info.data(), &bytes))
+	{
+		return 0;
+	}
+	unsigned int result = 0;
+	for (size_t i = 0; i < bytes / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION); ++i)
+	{
+		const SYSTEM_LOGICAL_PROCESSOR_INFORMATION& e = info[i];
+		if ((e.Relationship == RelationCache) && (e.Cache.Level == 1) && ((e.Cache.Type == CacheData) || (e.Cache.Type == CacheUnified)) && e.Cache.Size)
+		{
+			if (!result || (e.Cache.Size < result))
+			{
+				result = e.Cache.Size;
+			}
+		}
+	}
+	return result;
+#elif defined(__APPLE__)
+	long long size = 0;
+	size_t len = sizeof(size);
+	return ((sysctlbyname("hw.l1dcachesize", &size, &len, nullptr, 0) == 0) && (size > 0)) ? static_cast<unsigned int>(size) : 0;
+#else
+	unsigned int result = 0;
+#ifdef __linux__
+	// /sys/devices/system/cpu/cpuN/cache/indexM: level, type (Data, Instruction, Unified) and size ("32K")
+	for (unsigned int cpu = 0; cpu < 4096; ++cpu)
+	{
+		char path[96];
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u", cpu);
+		if (access(path, F_OK) != 0)
+		{
+			break;
+		}
+		for (unsigned int index = 0; index < 8; ++index)
+		{
+			int level = 0;
+			char type[16] = "";
+			unsigned int size = 0;
+			char unit = 0;
+			snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cache/index%u/level", cpu, index);
+			FILE* f = fopen(path, "r");
+			if (!f)
+			{
+				break;
+			}
+			const bool hasLevel = (fscanf(f, "%d", &level) == 1);
+			fclose(f);
+			if (!hasLevel || (level != 1))
+			{
+				continue;
+			}
+			snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cache/index%u/type", cpu, index);
+			f = fopen(path, "r");
+			if (f)
+			{
+				if (fscanf(f, "%15s", type) != 1)
+				{
+					type[0] = 0;
+				}
+				fclose(f);
+			}
+			if ((type[0] != 'D') && (type[0] != 'U'))
+			{
+				continue;
+			}
+			snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cache/index%u/size", cpu, index);
+			f = fopen(path, "r");
+			if (f)
+			{
+				if (fscanf(f, "%u%c", &size, &unit) < 1)
+				{
+					size = 0;
+				}
+				fclose(f);
+			}
+			size *= (unit == 'M') ? 1048576U : ((unit == 'K') ? 1024U : 1U);
+			if (size && (!result || (size < result)))
+			{
+				result = size;
+			}
+		}
+	}
+#endif
+#if defined(__x86_64__)
+	if (!result)
+	{
+		result = L1DataCacheCPUID();
+	}
+#endif
+	return result;
+#endif
+}

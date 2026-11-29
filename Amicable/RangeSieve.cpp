@@ -60,6 +60,7 @@ num64 g_RangeSieveMinPrimes = 512; // measured crossover point for the 10^22 sea
 int g_RangeSieveTierOverride = -1;
 int g_RangeSieveScanLevel = -1;
 int g_RangeSieveLayout = -1;
+int g_RangeSieveRow = -1;
 // (measured on Zen 5 with 32 threads: k9, t3, k11, k1)
 int g_RangeSieveMaxTierByW[8] = { 5, 5, 5, 4, 3, 2, 2, 2 };
 std::atomic<num64> g_RangeSieveStats[12];
@@ -92,9 +93,12 @@ namespace
 {
 	enum : unsigned
 	{
-		SEG = 8192,             // entries per row and segment: 8 rows * 8192 * 4 bytes = 256 KB
-		SEG_STRIDE = SEG + 32,  // row stride (32 extra entries for the vectorized scan)
-		PRE2_PERIOD = 1024,     // period (in entries) of the 2-adic pattern, must divide SEG
+		// Entries per row and segment: 8 rows * 8192 * 4 bytes = 256 KB. SieveLayout is compiled for two row sizes, and
+		// RangeSieveInit takes the one that suits the L1 data cache (g_RangeSieveRow)
+		SEG_LARGE = 8192,
+		SEG_SMALL = 6144,
+		SEG_PAD = 32,           // extra entries of a row (for the vectorized scan)
+		PRE2_PERIOD = 1024,     // period (in entries) of the 2-adic pattern, must divide the row sizes
 		M_SMALL = 2048,         // odd moduli up to M_SMALL use per-row strides
 		MAX_Q = 65521,          // largest sieving prime
 		T_MAX_E = 10,           // tables of T(q, e) for e <= T_MAX_E
@@ -886,13 +890,14 @@ namespace
 	// next one. (Before: the next row and step from tables indexed by the current row, a chain of dependent loads per hit.)
 	struct WheelMod
 	{
-		unsigned short row[8];  // row offset (row * SEG_STRIDE) of hit k of the period
+		unsigned short row[8];  // row offset (row * row stride) of hit k of the period
 		unsigned short step[8]; // position increment after hit k
 		unsigned int j;         // position of the next hit in its row
 		int inc;
 		unsigned int k;
 	};
-	static_assert(7 * SEG_STRIDE < 65536, "WheelMod::row");
+	static_assert(7 * (SEG_LARGE + SEG_PAD) < 65536, "WheelMod::row");
+	static_assert((SEG_LARGE % PRE2_PERIOD == 0) && (SEG_SMALL % PRE2_PERIOD == 0), "row sizes");
 	enum : unsigned { WHEEL_MOD_MAX = 1U << 18 }; // WheelMod for m < WHEEL_MOD_MAX (16-bit steps: 6 * (m / 30) + 6 < 2^16)
 
 	// larger moduli (prime powers: fewer than 0.25 hits per segment): the same with 64-bit positions and steps
@@ -917,7 +922,7 @@ namespace
 	num64 g_inv35pow[2][2][48]; // [3 or 5][30- or 210-wheel][k]: (step / q)^-1 mod q^(k-1)
 	num64 g_inv7pow[24];        // [k]: 30^-1 mod 7^(k-1)
 	num64 g_inv105;             // 105^-1 mod 2^64
-	enum : unsigned { LAYOUT210_MIN_SPAN = 4 * 210 * SEG };
+	enum : unsigned { LAYOUT210_MIN_SPAN = 4 * 210 * SEG_LARGE }; // (the same for both row sizes)
 
 	// a modulus q^k <= span (q odd, not q = 3, 5 with k = 1) with its root r (q^k | A1 p + B1 <=> p == r (mod q^k)) and P0 mod q^k
 	struct ModRoot
@@ -947,8 +952,9 @@ namespace
 		bool operator<(const SparseHit& other) const { return p < other.p; }
 	};
 
-	struct SieveState
+	struct SieveStateBase
 	{
+		unsigned int seg; // entries per row and segment: the state is a SieveState<seg>
 		RowList rows[8];
 		std::vector<WheelMod> wheel;
 		std::vector<BigWheelMod> big;
@@ -958,18 +964,24 @@ namespace
 		std::vector<unsigned char> bandBytes;
 		CofactorBand band;
 		int pre2[8 * PRE2_PERIOD];
-		int S[8 * SEG_STRIDE];
 		// setup: A1 mod q, -B1 mod q, A1^-1 mod q and the root -B1 / A1 mod q for every sieving prime
 		alignas(16) uint16_t a1[MAX_TIER_PRIMES];
 		alignas(16) uint16_t nb1[MAX_TIER_PRIMES];
 		alignas(16) uint16_t inv[MAX_TIER_PRIMES];
 		alignas(16) uint16_t root[MAX_TIER_PRIMES];
+	};
+
+	// (SEG: entries per row and segment)
+	template <unsigned int SEG> struct SieveState : SieveStateBase
+	{
+		enum : unsigned { SEG_STRIDE = SEG + SEG_PAD }; // row stride
+		int S[8 * SEG_STRIDE];
 		// positions of a row inside the window and their sums (the scan)
 		unsigned short cand[SEG_STRIDE];
 		int candVal[SEG_STRIDE];
 	};
 
-	THREAD_LOCAL SieveState* t_state = nullptr;
+	THREAD_LOCAL SieveStateBase* t_state = nullptr;
 	THREAD_LOCAL int t_lastTier = -1;
 	THREAD_LOCAL double t_lastCheckShare = 0.0;
 
@@ -1118,8 +1130,9 @@ namespace
 	}
 
 	// Registers the modulus e for the layout s7 (cls: the constants of the rows)
-	FORCEINLINE void AddModulusLayout(SieveState& st, int (&cls)[8], const ModRoot& e, const num64 P0, const unsigned int s7)
+	template <unsigned int SEG> FORCEINLINE void AddModulusLayout(SieveState<SEG>& st, int (&cls)[8], const ModRoot& e, const num64 P0, const unsigned int s7)
 	{
+		enum : unsigned { SEG_STRIDE = SieveState<SEG>::SEG_STRIDE };
 		const unsigned int* w = W210[s7];
 		const num64 m = e.m;
 		const num64 r = e.r;
@@ -1248,8 +1261,9 @@ namespace
 
 	// Sieves the range in the layout s7 (0: the 30-wheel, 1..6: the sub-sieve p == s7 (mod 7) of the 210-wheel) and checks the
 	// survivors
-	void SieveLayout(SieveState& st, RangeSetup& rs, const unsigned int s7)
+	template <unsigned int SEG> void SieveLayout(SieveState<SEG>& st, RangeSetup& rs, const unsigned int s7)
 	{
+		enum : unsigned { SEG_STRIDE = SieveState<SEG>::SEG_STRIDE };
 		const SieveRange& R = *rs.R;
 		const Tier& tier = *rs.tier;
 		const unsigned int* w = W210[s7];
@@ -1519,6 +1533,8 @@ namespace
 	}
 }
 
+static unsigned int g_l1DataCache = 0;
+
 void RangeSieveInit()
 {
 	if (g_initialized)
@@ -1541,6 +1557,14 @@ void RangeSieveInit()
 #endif
 		g_RangeSieveScanLevel = level;
 		CheckCofactorInit(level);
+	}
+
+	// Rows of 8192 entries (32 KB) are the fastest with an L1 data cache of 48 KB (Zen 5: 6144 entries are 2.5% slower); with
+	// 32 KB of cache the smaller rows are faster (SpacemiT X60: by 6.5%)
+	g_l1DataCache = L1DataCacheSize();
+	if ((g_RangeSieveRow != SEG_SMALL) && (g_RangeSieveRow != SEG_LARGE))
+	{
+		g_RangeSieveRow = (g_l1DataCache && (g_l1DataCache <= 32768)) ? SEG_SMALL : SEG_LARGE;
 	}
 
 	for (int i = 0; i < 30; ++i)
@@ -1848,6 +1872,22 @@ num64 RangeSieveCountPrimes(num64 lo, num64 hi)
 	return count;
 }
 
+namespace
+{
+	// (SieveLayout for the row size of the state)
+	FORCEINLINE void SieveLayoutRows(SieveStateBase& st, RangeSetup& rs, const unsigned int s7)
+	{
+		if (st.seg == SEG_SMALL)
+		{
+			SieveLayout(static_cast<SieveState<SEG_SMALL>&>(st), rs, s7);
+		}
+		else
+		{
+			SieveLayout(static_cast<SieveState<SEG_LARGE>&>(st), rs, s7);
+		}
+	}
+}
+
 void SearchRangeSieve(const RangeData& r, num64 p_lo, num64 p_hi, unsigned int is_over_abundant_mask, num64 num_primes, int tierHint)
 {
 	num64 primes[MaxPrimeFactors];
@@ -1873,9 +1913,18 @@ void SearchRangeSieve(num128 M0, num128 sumM0, const num64* M0_primes, const uns
 
 	if (!t_state)
 	{
-		t_state = new SieveState();
+		if (g_RangeSieveRow == SEG_SMALL)
+		{
+			t_state = new SieveState<SEG_SMALL>();
+			t_state->seg = SEG_SMALL;
+		}
+		else
+		{
+			t_state = new SieveState<SEG_LARGE>();
+			t_state->seg = SEG_LARGE;
+		}
 	}
-	SieveState& st = *t_state;
+	SieveStateBase& st = *t_state;
 	const auto startTime = std::chrono::steady_clock::now();
 
 	SieveRange R;
@@ -2390,12 +2439,12 @@ void SearchRangeSieve(num128 M0, num128 sumM0, const num64* M0_primes, const uns
 		}
 		for (unsigned int s7 = 1; s7 < 7; ++s7)
 		{
-			SieveLayout(st, rs, s7);
+			SieveLayoutRows(st, rs, s7);
 		}
 	}
 	else
 	{
-		SieveLayout(st, rs, 0);
+		SieveLayoutRows(st, rs, 0);
 	}
 	const num64 numSurvivors = rs.numSurvivors;
 	const num64 numChecked = rs.numChecked;
@@ -2466,6 +2515,15 @@ void RangeSievePrintStats()
 		std::cerr << "Range sieve: RISC-V vector code, " << VectorBitsRVV() << "-bit vectors" << std::endl;
 	}
 #endif
+	std::cerr << "Range sieve: rows of " << g_RangeSieveRow << " entries, L1 data cache ";
+	if (g_l1DataCache)
+	{
+		std::cerr << (g_l1DataCache / 1024) << " KB" << std::endl;
+	}
+	else
+	{
+		std::cerr << "unknown" << std::endl;
+	}
 	std::cerr << "Range sieve: " << g_RangeSieveStats[0] << " ranges, " << g_RangeSieveStats[1] << " numbers, " << g_RangeSieveStats[2] << " survivors, " << g_RangeSieveStats[3] << " with a prime p, " << g_RangeSieveStats[4] << " inconsistent sums";
 #ifdef RANGE_SIEVE_CHECK_COMPARE
 	std::cerr << ", " << g_RangeSieveStats[5] << " different results of the old and new checks";

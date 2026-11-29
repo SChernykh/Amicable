@@ -10,6 +10,9 @@
 static_assert(false, "This compiler is not supported");
 #endif
 
+// The smallest L1 data cache of the CPUs in bytes, 0 if the system doesn't tell
+unsigned int L1DataCacheSize();
+
 // x86-64 (SSE2 included): the SIMD code paths (AVX2 and AVX-512 chosen at runtime by CPUID). ARM64: NEON (every ARM64 CPU has it).
 // RISC-V on Linux: the vector extension, chosen at runtime (GCC 14 or Clang 18 for its functions). Other architectures only compile
 // the portable code; AMICABLE_PORTABLE selects it everywhere (to test it).

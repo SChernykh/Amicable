@@ -23,7 +23,8 @@ On x86-64 the hot loops have SSE2, AVX2 and AVX-512 versions, chosen at run time
 inverses. On RISC-V (Linux) the same two use the vector extension when the CPU and the kernel have it, with vectors of any length;
 the program itself is built for the base instruction set (rv64gc) and runs without the extension. rv64gc has no bit scan
 instructions: the scans use those of Zbb when the CPU has them, portable code otherwise (both inline). `AMICABLE_PORTABLE` selects the
-portable code everywhere. The statistics of the sieve are printed to stderr at the end of a run.
+portable code everywhere. The sieve has two row sizes: 6144 entries when the smallest L1 data cache of the CPUs is 32 KB or less,
+8192 otherwise (and where the system doesn't tell the size). The statistics of the sieve are printed to stderr at the end of a run.
 
 ## Command line options
 
@@ -33,5 +34,5 @@ portable code everywhere. The statistics of the sieve are printed to stderr at t
   sieve runs)
 - testing: `/sieve_tier t` (force the depth tier 0..5), `/sieve_wtiers a,b,...` (the deepest tier for each of the 8 classes of the
   window height), `/sieve_scan 0|1|2` (SSE2, AVX2, AVX-512: at most what the CPU supports; ARM64 and RISC-V: 0 = the portable code,
-  1 = NEON or the vector extension; before `/test` on the command line), `/sieve_layout 30|210` (the wheel of the sieve),
+  1 = NEON or the vector extension; before `/test` on the command line), `/sieve_layout 30|210` (the wheel of the sieve), `/sieve_row 6144|8192` (the entries per row),
   `/sieve_band 0|1` (the band sieve off/on), `/sieve_band_min k` (the band only in ranges of at least 2^k numbers, default 14)
