@@ -11,7 +11,8 @@
 #include <cstdint>
 #include <mutex>
 
-// (x86-64: SSE2, and AVX2 / AVX-512 chosen at runtime; ARM64: NEON; the portable code elsewhere)
+// (x86-64: SSE2, and AVX2 / AVX-512 chosen at runtime; ARM64: NEON; RISC-V: the vector extension chosen at runtime; the portable
+// code elsewhere)
 #if AMICABLE_X64
 #include <emmintrin.h>
 #include <immintrin.h>
@@ -21,6 +22,14 @@
 #endif
 #if AMICABLE_NEON
 #include <arm_neon.h>
+#endif
+#if AMICABLE_RVV
+// (the program is built for the base instruction set: only the functions with this attribute use the vector extension)
+#include <riscv_vector.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#define RANGE_SIEVE_TARGET_RVV __attribute__((target("arch=+v")))
 #endif
 
 // (MSVC compiles AVX intrinsics in any function; GCC needs the target attribute)
@@ -330,6 +339,87 @@ namespace
 	}
 #endif
 
+#if AMICABLE_RVV
+	bool g_rvv = false; // RangeSieveInit: the CPU and the kernel have the vector extension (and not /sieve_scan 0)
+
+	// The kernel reports the ratified vector extension (1.0) with riscv_hwprobe (Linux 6.5); a process can have it switched off
+	bool HasRVV()
+	{
+		struct { long long key; unsigned long long value; } probe = { 4, 0 }; // RISCV_HWPROBE_KEY_IMA_EXT_0
+		if ((syscall(258, &probe, 1UL, 0UL, nullptr, 0U) != 0) || (probe.key != 4) || !(probe.value & 4)) // riscv_hwprobe, IMA_V
+		{
+			return false;
+		}
+		const int state = prctl(70, 0UL, 0UL, 0UL, 0UL); // PR_RISCV_V_GET_CONTROL: 1 = off, 0 = the system's default
+		if (state >= 0)
+		{
+			if ((state & 3) == 1)
+			{
+				return false;
+			}
+			if ((state & 3) == 0)
+			{
+				FILE* f = fopen("/proc/sys/abi/riscv_v_default_allow", "r");
+				if (f)
+				{
+					const int c = fgetc(f);
+					fclose(f);
+					if (c == '0')
+					{
+						return false;
+					}
+				}
+			}
+		}
+		return true;
+	}
+
+	RANGE_SIEVE_TARGET_RVV unsigned int VectorBitsRVV()
+	{
+		return static_cast<unsigned int>(__riscv_vsetvlmax_e8m1()) * 8;
+	}
+
+	// The same as the SSE2 code, as many primes per step as the vectors hold (2 registers: 32 primes with 256-bit vectors)
+	RANGE_SIEVE_TARGET_RVV FORCEINLINE vuint16m2_t MontMul16RVV(const vuint16m2_t x, const vuint16m2_t y, const vuint16m2_t q, const vuint16m2_t qn, const size_t vl)
+	{
+		const vuint16m2_t lo = __riscv_vmul_vv_u16m2(x, y, vl);
+		const vuint16m2_t hi = __riscv_vmulhu_vv_u16m2(x, y, vl);
+		const vuint16m2_t mh = __riscv_vmulhu_vv_u16m2(__riscv_vmul_vv_u16m2(lo, qn, vl), q, vl);
+		// the carry: 1 where lo != 0
+		const vuint16m2_t s = __riscv_vadd_vv_u16m2(hi, mh, vl);
+		const vuint16m2_t u = __riscv_vadd_vx_u16m2_mu(__riscv_vmsne_vx_u16m2_b8(lo, 0, vl), s, s, 1, vl); // < 2 q
+		// u - q wraps around above u iff u < q
+		return __riscv_vminu_vv_u16m2(u, __riscv_vsub_vv_u16m2(u, q, vl), vl);
+	}
+
+	RANGE_SIEVE_TARGET_RVV void BatchInverseRVV(const uint16_t* a, const uint16_t* b, uint16_t* inv, uint16_t* r, unsigned int n)
+	{
+		for (unsigned int i = 0; i < n;)
+		{
+			const size_t vl = __riscv_vsetvl_e16m2(n - i);
+			const vuint16m2_t q = __riscv_vle16_v_u16m2(g_mq + i, vl);
+			const vuint16m2_t qn = __riscv_vle16_v_u16m2(g_mqn + i, vl);
+			const vuint16m2_t e = __riscv_vle16_v_u16m2(g_mexp + i, vl);
+			const vuint16m2_t am = MontMul16RVV(__riscv_vle16_v_u16m2(a + i, vl), __riscv_vle16_v_u16m2(g_mr2 + i, vl), q, qn, vl);
+			vuint16m2_t x = __riscv_vle16_v_u16m2(g_mone + i, vl);
+			int top = 0;
+			for (unsigned int g = i / MONT_GROUP; g <= (i + static_cast<unsigned int>(vl) - 1) / MONT_GROUP; ++g)
+			{
+				top = std::max(top, static_cast<int>(g_mtop[g]));
+			}
+			for (int bit = top; bit >= 0; --bit)
+			{
+				const vuint16m2_t sq = MontMul16RVV(x, x, q, qn, vl);
+				const vbool8_t m = __riscv_vmsne_vx_u16m2_b8(__riscv_vand_vx_u16m2(e, static_cast<uint16_t>(1U << bit), vl), 0, vl);
+				x = __riscv_vmerge_vvm_u16m2(sq, MontMul16RVV(sq, am, q, qn, vl), m, vl);
+			}
+			__riscv_vse16_v_u16m2(inv + i, MontMul16RVV(x, __riscv_vmv_v_x_u16m2(1, vl), q, qn, vl), vl);
+			__riscv_vse16_v_u16m2(r + i, MontMul16RVV(x, __riscv_vle16_v_u16m2(b + i, vl), q, qn, vl), vl);
+			i += static_cast<unsigned int>(vl);
+		}
+	}
+#endif
+
 	// For the first n primes (n a multiple of MONT_GROUP): inv[i] = a[i]^-1 mod q and r[i] = b[i] * a[i]^-1 mod q (a[i] < q, b[i] < q;
 	// a[i] == 0 gives inv[i] == r[i] == 0)
 	void BatchInverse(const uint16_t* a, const uint16_t* b, uint16_t* inv, uint16_t* r, unsigned int n)
@@ -401,6 +491,13 @@ namespace
 		if (g_RangeSieveScanLevel != 0)
 		{
 			BatchInverseNEON(a, b, inv, r, n);
+			return;
+		}
+#endif
+#if AMICABLE_RVV
+		if (g_rvv)
+		{
+			BatchInverseRVV(a, b, inv, r, n);
 			return;
 		}
 #endif
@@ -632,13 +729,66 @@ namespace
 	}
 #endif
 
+#if AMICABLE_RVV
+	// As many entries per step as the vectors hold (8 registers: 64 entries with 256-bit vectors), at most to the end of the pattern
+	RANGE_SIEVE_TARGET_RVV unsigned int ScanRowRVV(int* row, const int* pat, unsigned int len, int lo, int hi, unsigned short* out, int* outVal)
+	{
+		unsigned int n = 0;
+		const bool empty = (hi < lo);
+		const unsigned int w = static_cast<unsigned int>(hi) - static_cast<unsigned int>(lo);
+		for (unsigned int j = 0; j < len;)
+		{
+			const unsigned int p = j & (PRE2_PERIOD - 1);
+			const int* pp = pat + p;
+			int* r = row + j;
+			const size_t vl = __riscv_vsetvl_e32m8(std::min<unsigned int>(len - j, PRE2_PERIOD - p));
+			if (!empty)
+			{
+				const vint32m8_t v = __riscv_vadd_vv_i32m8(__riscv_vle32_v_i32m8(r, vl), __riscv_vle32_v_i32m8(pp, vl), vl);
+				const vbool4_t m = __riscv_vmsleu_vx_u32m8_b4(__riscv_vsub_vx_u32m8(__riscv_vreinterpret_v_i32m8_u32m8(v), static_cast<unsigned int>(lo), vl), w, vl);
+				if (__riscv_vfirst_m_b4(m, vl) >= 0)
+				{
+					// the entries in the window from the mask, as in the AVX-512 code. The mask has vl <= PRE2_PERIOD bits and is stored
+					// in whole bytes; its bits after vl can be set
+					num64 bits[PRE2_PERIOD / 64];
+					const size_t last = (vl - 1) / 64;
+					bits[last] = 0;
+					__riscv_vsm_v_b4(reinterpret_cast<uint8_t*>(bits), m, vl);
+					if (vl & 63)
+					{
+						bits[last] &= (num64(1) << (vl & 63)) - 1;
+					}
+					for (size_t i = 0; i <= last; ++i)
+					{
+						for (num64 k = bits[i]; k; k &= k - 1)
+						{
+							unsigned long t;
+							_BitScanForward64(&t, k);
+							t += i * 64;
+							out[n] = static_cast<unsigned short>(j + t);
+							outVal[n] = r[t] + pp[t];
+							++n;
+						}
+					}
+				}
+			}
+			__riscv_vse32_v_i32m8(r, __riscv_vmv_v_x_i32m8(0, vl), vl);
+			j += static_cast<unsigned int>(vl);
+		}
+		return n;
+	}
+#endif
+
 	ScanRowFn g_scanRow = ScanRowSSE2;
 
-	// 0: SSE2 (or the portable code), 1: AVX2, 2: AVX-512 (F), each with OS support of the registers. ARM64: 1 is NEON
+	// 0: SSE2 (or the portable code), 1: AVX2, 2: AVX-512 (F), each with OS support of the registers. ARM64: 1 is NEON.
+	// RISC-V: 1 is the vector extension
 	int DetectScanLevel()
 	{
 #if AMICABLE_NEON
 		return 1;
+#elif AMICABLE_RVV
+		return HasRVV() ? 1 : 0;
 #elif !AMICABLE_X64
 		return 0;
 #elif defined(_MSC_VER)
@@ -1386,6 +1536,9 @@ void RangeSieveInit()
 		g_scanRow = (level == 2) ? ScanRowAVX512 : ((level == 1) ? ScanRowAVX2 : ScanRowSSE2);
 #elif AMICABLE_NEON
 		g_scanRow = (level == 1) ? ScanRowNEON : ScanRowSSE2;
+#elif AMICABLE_RVV
+		g_rvv = (level == 1);
+		g_scanRow = g_rvv ? ScanRowRVV : ScanRowSSE2;
 #else
 		g_scanRow = ScanRowSSE2;
 #endif
@@ -2307,6 +2460,12 @@ void RangeSieveLastCall(int& tier, double& checkShare)
 
 void RangeSievePrintStats()
 {
+#if AMICABLE_RVV
+	if (g_rvv)
+	{
+		std::cerr << "Range sieve: RISC-V vector code, " << VectorBitsRVV() << "-bit vectors" << std::endl;
+	}
+#endif
 	std::cerr << "Range sieve: " << g_RangeSieveStats[0] << " ranges, " << g_RangeSieveStats[1] << " numbers, " << g_RangeSieveStats[2] << " survivors, " << g_RangeSieveStats[3] << " with a prime p, " << g_RangeSieveStats[4] << " inconsistent sums";
 #ifdef RANGE_SIEVE_CHECK_COMPARE
 	std::cerr << ", " << g_RangeSieveStats[5] << " different results of the old and new checks";

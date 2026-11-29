@@ -290,7 +290,7 @@ int main(int argc, char* argv[])
 		}
 
 		// testing: the vector code of the range sieve scan (0 = SSE2, 1 = AVX2, 2 = AVX-512; at most what the CPU supports). ARM64: 0 = the
-		// portable code, 1 = NEON
+		// portable code, 1 = NEON. RISC-V: 0 = the portable code, 1 = the vector extension
 		if ((strcmp(argv[i], "/sieve_scan") == 0) && (i + 1 < argc))
 		{
 			g_RangeSieveScanLevel = atoi(argv[++i]);

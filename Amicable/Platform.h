@@ -11,7 +11,8 @@ static_assert(false, "This compiler is not supported");
 #endif
 
 // x86-64 (SSE2 included): the SIMD code paths (AVX2 and AVX-512 chosen at runtime by CPUID). ARM64: NEON (every ARM64 CPU has it).
-// Other architectures (RISC-V) only compile the portable code; AMICABLE_PORTABLE selects it on x86-64 and ARM64 too (to test it).
+// RISC-V on Linux: the vector extension, chosen at runtime (GCC 14 or Clang 18 for its functions). Other architectures only compile
+// the portable code; AMICABLE_PORTABLE selects it everywhere (to test it).
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(AMICABLE_PORTABLE)
 #define AMICABLE_X64 1
 #else
@@ -22,6 +23,12 @@ static_assert(false, "This compiler is not supported");
 #define AMICABLE_NEON 1
 #else
 #define AMICABLE_NEON 0
+#endif
+
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(__linux__) && !defined(AMICABLE_PORTABLE) && (defined(__clang__) ? (__clang_major__ >= 18) : (__GNUC__ >= 14))
+#define AMICABLE_RVV 1
+#else
+#define AMICABLE_RVV 0
 #endif
 
 // A fast monotonic counter for shares of time (the time stamp counter on x86-64, steady_clock elsewhere)
