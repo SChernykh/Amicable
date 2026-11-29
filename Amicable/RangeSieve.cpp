@@ -11,13 +11,16 @@
 #include <cstdint>
 #include <mutex>
 
-// (x86-64 only: SSE2, and AVX2 / AVX-512 chosen at runtime; the portable code elsewhere)
+// (x86-64: SSE2, and AVX2 / AVX-512 chosen at runtime; ARM64: NEON; the portable code elsewhere)
 #if AMICABLE_X64
 #include <emmintrin.h>
 #include <immintrin.h>
 #define RANGE_SIEVE_SSE2 1
 #else
 #define RANGE_SIEVE_SSE2 0
+#endif
+#if AMICABLE_NEON
+#include <arm_neon.h>
 #endif
 
 // (MSVC compiles AVX intrinsics in any function; GCC needs the target attribute)
@@ -98,8 +101,10 @@ namespace
 		NUM_W_CLASSES = 8,
 	};
 
-	const long double FX = 67108864.0L; // fixed point: 2^26 per unit of natural logarithm
+	const double FX = 67108864.0;       // fixed point: 2^26 per unit of natural logarithm
 	const int MARGIN = 64;              // fixed-point slack (actual rounding error is at most ~10)
+	const double W_SKIP = -1e-9;        // a range with W below this is skipped (the rounding error of W is below 1e-13)
+	double* g_testW = nullptr;          // (/test) SearchRangeSieve stores W here and returns
 
 	const unsigned int W30[8] = { 1, 7, 11, 13, 17, 19, 23, 29 };
 	signed char CLS30[30];
@@ -130,8 +135,8 @@ namespace
 	bool g_initialized = false;
 
 	// Inverses of the setup (a^-1 mod q for every sieving prime of a range): Fermat (a^(q-2)) with Montgomery multiplications in
-	// 16-bit lanes (R = 2^16, q < 2^15), 8 primes per SSE2 vector, instead of an extended Euclid with a division per step for every
-	// prime. The tables are padded to a multiple of MONT_GROUP with q = 3.
+	// 16-bit lanes (R = 2^16, q < 2^15), 8 primes per SSE2 or NEON vector, instead of an extended Euclid with a division per step for
+	// every prime. The tables are padded to a multiple of MONT_GROUP with q = 3.
 	enum : unsigned { MONT_GROUP = 8, MAX_TIER_PRIMES = 3584 };
 	alignas(16) uint16_t g_mq[MAX_TIER_PRIMES];   // q
 	alignas(16) uint16_t g_mqn[MAX_TIER_PRIMES];  // -q^-1 mod 2^16
@@ -156,19 +161,19 @@ namespace
 	unsigned short g_firstIdx[32768];
 	std::vector<int> g_rowModIdx; // per prime index (q <= M_SMALL): index of q^1 in g_rowMod, -1 for 3 and 5
 
-	FORCEINLINE long double LogSigmaRatio(long double q, int e)
+	FORCEINLINE double LogSigmaRatio(double q, int e)
 	{
 		if (e <= 0)
 		{
-			return 0.0L;
+			return 0.0;
 		}
 		// sigma(q^e) / q^e = (q - q^-e) / (q - 1)
-		return logl((q - powl(q, static_cast<long double>(-e))) / (q - 1.0L));
+		return log((q - pow(q, static_cast<double>(-e))) / (q - 1.0));
 	}
 
-	FORCEINLINE int FixedPoint(long double x)
+	FORCEINLINE int FixedPoint(double x)
 	{
-		return static_cast<int>(llroundl(x * FX));
+		return static_cast<int>(llround(x * FX));
 	}
 
 	FORCEINLINE int T(unsigned int qi, int e)
@@ -257,6 +262,74 @@ namespace
 	}
 #endif
 
+#if AMICABLE_NEON
+	// The same as the SSE2 code, 8 primes per NEON vector
+	FORCEINLINE uint16x8_t MontMul16(const uint16x8_t x, const uint16x8_t y, const uint16x8_t q, const uint16x8_t qn)
+	{
+		const uint16x8_t xyl = vreinterpretq_u16_u32(vmull_u16(vget_low_u16(x), vget_low_u16(y)));
+		const uint16x8_t xyh = vreinterpretq_u16_u32(vmull_high_u16(x, y));
+		const uint16x8_t lo = vuzp1q_u16(xyl, xyh);
+		const uint16x8_t hi = vuzp2q_u16(xyl, xyh);
+		const uint16x8_t m = vmulq_u16(lo, qn);
+		const uint16x8_t mh = vuzp2q_u16(vreinterpretq_u16_u32(vmull_u16(vget_low_u16(m), vget_low_u16(q))), vreinterpretq_u16_u32(vmull_high_u16(m, q)));
+		// the carry: vtstq is -1 where lo != 0
+		const uint16x8_t u = vsubq_u16(vaddq_u16(hi, mh), vtstq_u16(lo, lo)); // < 2 q
+		// u - q wraps around above u iff u < q
+		return vminq_u16(u, vsubq_u16(u, q));
+	}
+
+	void BatchInverseNEON(const uint16_t* a, const uint16_t* b, uint16_t* inv, uint16_t* r, unsigned int n)
+	{
+		const uint16x8_t one = vdupq_n_u16(1);
+		unsigned int i = 0;
+		for (; i + 4 * MONT_GROUP <= n; i += 4 * MONT_GROUP)
+		{
+			uint16x8_t q[4], qn[4], e[4], am[4], x[4];
+			int top = 0;
+			for (unsigned int k = 0; k < 4; ++k)
+			{
+				const unsigned int j = i + k * MONT_GROUP;
+				q[k] = vld1q_u16(g_mq + j);
+				qn[k] = vld1q_u16(g_mqn + j);
+				e[k] = vld1q_u16(g_mexp + j);
+				am[k] = MontMul16(vld1q_u16(a + j), vld1q_u16(g_mr2 + j), q[k], qn[k]);
+				x[k] = vld1q_u16(g_mone + j);
+				top = std::max(top, static_cast<int>(g_mtop[j / MONT_GROUP]));
+			}
+			for (int bit = top; bit >= 0; --bit)
+			{
+				const uint16x8_t bm = vdupq_n_u16(static_cast<uint16_t>(1U << bit));
+				for (unsigned int k = 0; k < 4; ++k)
+				{
+					const uint16x8_t sq = MontMul16(x[k], x[k], q[k], qn[k]);
+					x[k] = vbslq_u16(vtstq_u16(e[k], bm), MontMul16(sq, am[k], q[k], qn[k]), sq);
+				}
+			}
+			for (unsigned int k = 0; k < 4; ++k)
+			{
+				const unsigned int j = i + k * MONT_GROUP;
+				vst1q_u16(inv + j, MontMul16(x[k], one, q[k], qn[k]));
+				vst1q_u16(r + j, MontMul16(x[k], vld1q_u16(b + j), q[k], qn[k]));
+			}
+		}
+		for (; i < n; i += MONT_GROUP)
+		{
+			const uint16x8_t q = vld1q_u16(g_mq + i);
+			const uint16x8_t qn = vld1q_u16(g_mqn + i);
+			const uint16x8_t e = vld1q_u16(g_mexp + i);
+			const uint16x8_t am = MontMul16(vld1q_u16(a + i), vld1q_u16(g_mr2 + i), q, qn);
+			uint16x8_t x = vld1q_u16(g_mone + i);
+			for (int bit = g_mtop[i / MONT_GROUP]; bit >= 0; --bit)
+			{
+				const uint16x8_t sq = MontMul16(x, x, q, qn);
+				x = vbslq_u16(vtstq_u16(e, vdupq_n_u16(static_cast<uint16_t>(1U << bit))), MontMul16(sq, am, q, qn), sq);
+			}
+			vst1q_u16(inv + i, MontMul16(x, one, q, qn));
+			vst1q_u16(r + i, MontMul16(x, vld1q_u16(b + i), q, qn));
+		}
+	}
+#endif
+
 	// For the first n primes (n a multiple of MONT_GROUP): inv[i] = a[i]^-1 mod q and r[i] = b[i] * a[i]^-1 mod q (a[i] < q, b[i] < q;
 	// a[i] == 0 gives inv[i] == r[i] == 0)
 	void BatchInverse(const uint16_t* a, const uint16_t* b, uint16_t* inv, uint16_t* r, unsigned int n)
@@ -323,6 +396,14 @@ namespace
 			_mm_store_si128(reinterpret_cast<__m128i*>(r + i), MontMul16(x, _mm_load_si128(reinterpret_cast<const __m128i*>(b + i)), q, qn));
 		}
 #else
+#if AMICABLE_NEON
+		// (/sieve_scan 0: the portable code)
+		if (g_RangeSieveScanLevel != 0)
+		{
+			BatchInverseNEON(a, b, inv, r, n);
+			return;
+		}
+#endif
 		for (unsigned int i = 0; i < n; ++i)
 		{
 			const num64 q = g_mq[i];
@@ -340,6 +421,7 @@ namespace
 	// targets SSE2; g_RangeSieveScanLevel can choose a lower one). (x - lo) <= (hi - lo) as unsigned 32-bit numbers <=> lo <= x <= hi.
 	typedef unsigned int (*ScanRowFn)(int* row, const int* pat, unsigned int len, int lo, int hi, unsigned short* out, int* outVal);
 
+#if !RANGE_SIEVE_SSE2
 	FORCEINLINE unsigned int ScanBlock(const int* row, const int* pp, unsigned int j, unsigned int cnt, int lo, int hi, unsigned short* out, int* outVal, unsigned int n)
 	{
 		for (unsigned int t = 0; t < cnt; ++t)
@@ -354,6 +436,7 @@ namespace
 		}
 		return n;
 	}
+#endif
 
 	unsigned int ScanRowSSE2(int* row, const int* pat, unsigned int len, int lo, int hi, unsigned short* out, int* outVal)
 	{
@@ -381,7 +464,18 @@ namespace
 				const __m128i me = _mm_and_si128(_mm_cmpgt_epi32(e, vlo), _mm_cmplt_epi32(e, vhi));
 				if (_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(ma, mb), _mm_or_si128(md, me))) != 0)
 				{
-					n = ScanBlock(row, pp, j, 16, lo, hi, out, outVal, n);
+					// the entries in the window from the masks, as in the AVX-512 code
+					unsigned int k = static_cast<unsigned int>(_mm_movemask_ps(_mm_castsi128_ps(ma)) | (_mm_movemask_ps(_mm_castsi128_ps(mb)) << 4)
+						| (_mm_movemask_ps(_mm_castsi128_ps(md)) << 8) | (_mm_movemask_ps(_mm_castsi128_ps(me)) << 12));
+					do
+					{
+						unsigned long t;
+						_BitScanForward(&t, k);
+						out[n] = static_cast<unsigned short>(j + t);
+						outVal[n] = row[j + t] + pp[t];
+						++n;
+						k &= k - 1;
+					} while (k);
 				}
 			}
 			_mm_storeu_si128(r, zero);
@@ -427,7 +521,17 @@ namespace
 				const __m256i any = _mm256_or_si256(_mm256_or_si256(ma, mb), _mm256_or_si256(md, me));
 				if (!_mm256_testz_si256(any, any))
 				{
-					n = ScanBlock(row, pp, j, 32, lo, hi, out, outVal, n);
+					unsigned int k = static_cast<unsigned int>(_mm256_movemask_ps(_mm256_castsi256_ps(ma))) | (static_cast<unsigned int>(_mm256_movemask_ps(_mm256_castsi256_ps(mb))) << 8)
+						| (static_cast<unsigned int>(_mm256_movemask_ps(_mm256_castsi256_ps(md))) << 16) | (static_cast<unsigned int>(_mm256_movemask_ps(_mm256_castsi256_ps(me))) << 24);
+					do
+					{
+						unsigned long t;
+						_BitScanForward(&t, k);
+						out[n] = static_cast<unsigned short>(j + t);
+						outVal[n] = row[j + t] + pp[t];
+						++n;
+						k &= k - 1;
+					} while (k);
 				}
 			}
 			_mm256_storeu_si256(r, zero);
@@ -481,12 +585,61 @@ namespace
 
 #endif
 
+#if AMICABLE_NEON
+	// 16 entries per step, as the SSE2 code
+	unsigned int ScanRowNEON(int* row, const int* pat, unsigned int len, int lo, int hi, unsigned short* out, int* outVal)
+	{
+		unsigned int n = 0;
+		const bool empty = (hi < lo);
+		const uint32x4_t vlo = vdupq_n_u32(static_cast<unsigned int>(lo));
+		const uint32x4_t vw = vdupq_n_u32(static_cast<unsigned int>(hi) - static_cast<unsigned int>(lo));
+		const int32x4_t zero = vdupq_n_s32(0);
+		for (unsigned int j = 0; j < len; j += 16)
+		{
+			const int* pp = pat + (j & (PRE2_PERIOD - 1));
+			int* r = row + j;
+			if (!empty)
+			{
+				const uint32x4_t a = vsubq_u32(vreinterpretq_u32_s32(vaddq_s32(vld1q_s32(r), vld1q_s32(pp))), vlo);
+				const uint32x4_t b = vsubq_u32(vreinterpretq_u32_s32(vaddq_s32(vld1q_s32(r + 4), vld1q_s32(pp + 4))), vlo);
+				const uint32x4_t d = vsubq_u32(vreinterpretq_u32_s32(vaddq_s32(vld1q_s32(r + 8), vld1q_s32(pp + 8))), vlo);
+				const uint32x4_t e = vsubq_u32(vreinterpretq_u32_s32(vaddq_s32(vld1q_s32(r + 12), vld1q_s32(pp + 12))), vlo);
+				if (vmaxvq_u32(vcleq_u32(vminq_u32(vminq_u32(a, b), vminq_u32(d, e)), vw)) != 0)
+				{
+					// 4 bits per entry (NEON has no movemask), then the entries in the window as in the AVX-512 code
+					const uint16x8_t mab = vcombine_u16(vmovn_u32(vcleq_u32(a, vw)), vmovn_u32(vcleq_u32(b, vw)));
+					const uint16x8_t mde = vcombine_u16(vmovn_u32(vcleq_u32(d, vw)), vmovn_u32(vcleq_u32(e, vw)));
+					const uint16x8_t m = vreinterpretq_u16_u8(vcombine_u8(vmovn_u16(mab), vmovn_u16(mde)));
+					num64 k = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(m, 4)), 0) & 0x1111111111111111ULL;
+					do
+					{
+						unsigned long t;
+						_BitScanForward64(&t, k);
+						t >>= 2;
+						out[n] = static_cast<unsigned short>(j + t);
+						outVal[n] = r[t] + pp[t];
+						++n;
+						k &= k - 1;
+					} while (k);
+				}
+			}
+			vst1q_s32(r, zero);
+			vst1q_s32(r + 4, zero);
+			vst1q_s32(r + 8, zero);
+			vst1q_s32(r + 12, zero);
+		}
+		return n;
+	}
+#endif
+
 	ScanRowFn g_scanRow = ScanRowSSE2;
 
-	// 0: SSE2 (or the portable code), 1: AVX2, 2: AVX-512 (F), each with OS support of the registers
+	// 0: SSE2 (or the portable code), 1: AVX2, 2: AVX-512 (F), each with OS support of the registers. ARM64: 1 is NEON
 	int DetectScanLevel()
 	{
-#if !AMICABLE_X64
+#if AMICABLE_NEON
+		return 1;
+#elif !AMICABLE_X64
 		return 0;
 #elif defined(_MSC_VER)
 		int r[4];
@@ -1160,8 +1313,8 @@ namespace
 			{
 				const num128 Nlo = R.A * lo_p + R.B;
 				const num128 Nhi = R.A * hi_p + R.B;
-				const long double tmin = Num128ToDouble(R.B * (lo_p + 1)) / Num128ToDouble(Nlo);
-				const long double tmax = Num128ToDouble(R.B * (hi_p + 1)) / Num128ToDouble(Nhi);
+				const double tmin = Num128ToDouble(R.B * (lo_p + 1)) / Num128ToDouble(Nlo);
+				const double tmax = Num128ToDouble(R.B * (hi_p + 1)) / Num128ToDouble(Nhi);
 				unsigned int L = 0;
 				{
 					num128 t = Nhi;
@@ -1171,9 +1324,9 @@ namespace
 						++L;
 					}
 				}
-				const long double rho = tier.rho[(L + 1 < 100) ? (L + 1) : 99];
-				lo_fx = static_cast<int>(floorl((logl(tmin) - logl(rho)) * FX)) - MARGIN;
-				hi_fx = static_cast<int>(ceill(logl(tmax) * FX)) + MARGIN;
+				const double rho = tier.rho[(L + 1 < 100) ? (L + 1) : 99];
+				lo_fx = static_cast<int>(floor((log(tmin) - log(rho)) * FX)) - MARGIN;
+				hi_fx = static_cast<int>(ceil(log(tmax) * FX)) + MARGIN;
 			}
 
 			// scan for positions inside the window (rare)
@@ -1231,6 +1384,8 @@ void RangeSieveInit()
 		const int level = ((g_RangeSieveScanLevel >= 0) && (g_RangeSieveScanLevel < detected)) ? g_RangeSieveScanLevel : detected;
 #if AMICABLE_X64
 		g_scanRow = (level == 2) ? ScanRowAVX512 : ((level == 1) ? ScanRowAVX2 : ScanRowSSE2);
+#elif AMICABLE_NEON
+		g_scanRow = (level == 1) ? ScanRowNEON : ScanRowSSE2;
 #else
 		g_scanRow = ScanRowSSE2;
 #endif
@@ -1347,12 +1502,12 @@ void RangeSieveInit()
 		g_Rsq[i] = num64(-1) / q2;
 		for (unsigned int e = 0; e <= T_MAX_E; ++e)
 		{
-			g_T[e][i] = FixedPoint(LogSigmaRatio(static_cast<long double>(q), static_cast<int>(e)));
+			g_T[e][i] = FixedPoint(LogSigmaRatio(static_cast<double>(q), static_cast<int>(e)));
 		}
 	}
 	for (int v = 0; v < 128; ++v)
 	{
-		g_T2[v] = FixedPoint(LogSigmaRatio(2.0L, v));
+		g_T2[v] = FixedPoint(LogSigmaRatio(2.0, v));
 	}
 
 	g_inv15 = 15;
@@ -1638,8 +1793,8 @@ void SearchRangeSieve(num128 M0, num128 sumM0, const num64* M0_primes, const uns
 	}
 
 	unsigned int wClass;
-	long double logHi;
-	long double logK2;
+	double logHi;
+	double logK2;
 	unsigned int v2K;
 	{
 		// (on the 128-bit number, as below: a shift of the low word alone by 64 or more would be undefined if g were a multiple of 2^64)
@@ -1649,15 +1804,20 @@ void SearchRangeSieve(num128 M0, num128 sumM0, const num64* M0_primes, const uns
 			++v2g;
 		}
 		v2K = v2g + (((LowWord(A1) & 1) && (LowWord(B1) & 1)) ? 1 : 0);
-		logK2 = LogSigmaRatio(2.0L, static_cast<int>(v2K));
-		long double logK = logK2;
+		logK2 = LogSigmaRatio(2.0, static_cast<int>(v2K));
+		double logK = logK2;
 		for (unsigned int i = 0; i < M0_num_factors; ++i)
 		{
-			logK += LogSigmaRatio(static_cast<long double>(M0_primes[i]), gExp[i]);
+			logK += LogSigmaRatio(static_cast<double>(M0_primes[i]), gExp[i]);
 		}
-		logHi = logl(static_cast<long double>(Num128ToDouble(R.B * (p_hi + 1)))) - logl(static_cast<long double>(Num128ToDouble(R.A * p_hi + R.B)));
-		const double W = static_cast<double>(logHi - logK);
-		if (W < -1e-9)
+		logHi = log(Num128ToDouble(R.B * (p_hi + 1))) - log(Num128ToDouble(R.A * p_hi + R.B));
+		const double W = logHi - logK;
+		if (g_testW)
+		{
+			*g_testW = W;
+			return;
+		}
+		if (W < W_SKIP)
 		{
 			g_RangeSieveStats[6] += 1;
 			return;
@@ -1965,19 +2125,19 @@ void SearchRangeSieve(num128 M0, num128 sumM0, const num64* M0_primes, const uns
 		else
 		{
 			// (KQ: the part of K with the primes <= Q, a divisor of every N of the range that CheckSurvivor removes)
-			long double logKQ = logK2;
+			double logKQ = logK2;
 			double KQ = ldexp(1.0, static_cast<int>(v2K));
 			for (unsigned int i = 0; i < M0_num_factors; ++i)
 			{
 				if ((M0_primes[i] & 1) && (M0_primes[i] <= tier.Q))
 				{
-					logKQ += LogSigmaRatio(static_cast<long double>(M0_primes[i]), gExp[i]);
+					logKQ += LogSigmaRatio(static_cast<double>(M0_primes[i]), gExp[i]);
 					KQ *= pow(static_cast<double>(M0_primes[i]), gExp[i]);
 				}
 			}
-			const double WQ = static_cast<double>(logHi - logKQ);
+			const double WQ = logHi - logKQ;
 			const double Nmax = Num128ToDouble(R.A * p_hi + R.B);
-			// (WQ > 1e-15: L0 stays below 2^53. With 80-bit long doubles WQ can be far smaller, and L0 was converted to an integer and its
+			// (WQ > 1e-15: L0 stays below 2^53. Rounding can leave a far smaller WQ, and L0 is converted to an integer and its
 			// bit length used as a divisor below; a range that close to W = 0 has no band then, which only costs time)
 			if ((WQ > 1e-15) && (WQ < 1e-4))
 			{
@@ -2008,8 +2168,8 @@ void SearchRangeSieve(num128 M0, num128 sumM0, const num64* M0_primes, const uns
 				// The numbers whose prime factors <= Q are those of K have L <= L1 = 1 / (e^W_Q(p_lo) - 1 - 1 / n2) (T / N grows with p;
 				// n2 >= (A1 p_lo + B1) / 2). Any other prime power <= Q (q^2 for a prime q of K, a new prime) changes W by much more and
 				// gives a larger L. Where W crosses 0 in the range (W_Q(p_lo) <= 0), L has no bound near that point.
-				const long double logLo = logl(static_cast<long double>(Num128ToDouble(R.B * (p_lo + 1)))) - logl(static_cast<long double>(Num128ToDouble(R.A * p_lo + R.B)));
-				const double WQlo = static_cast<double>(logLo - logKQ);
+				const double logLo = log(Num128ToDouble(R.B * (p_lo + 1))) - log(Num128ToDouble(R.A * p_lo + R.B));
+				const double WQlo = logLo - logKQ;
 				const double den = expm1(WQlo) - 2.0 / Num128ToDouble(A1 * p_lo + B1);
 				const double L1 = ((WQlo > 1e-9) && (den > 0.5 * expm1(WQlo))) ? (1.001 / den) : std::numeric_limits<double>::infinity();
 				if (allDecidable)
@@ -2244,6 +2404,9 @@ bool TestRangeSieve()
 	//    factorization of n (BandSieve itself is checked by the sieve runs of 3) and by RANGE_SIEVE_VERIFY_BAND).
 	// 3) Full sieve runs on a short interval around p find it (sampled: each run has a setup cost), also with a band forced around L and
 	//    E (tier 2). Every number they find that is not in the c2 files is printed: a new pair (to be verified) or a false report.
+	// 4) The range skip: W as SearchRangeSieve computes it for a range that ends at p_hi is within 1e-12 of its exact value,
+	//    log(T / (n2 sigma(K))) with N = K n2 in integers. At p_hi = p, the last range that has the pair (W >= 0 there), and for
+	//    every 16th pair at the two odd p_hi around W = W_SKIP, where the range below it must be skipped.
 	const char* files[] = { "c2_3.txt", "c2_4.txt", "c2_5.txt", "c2_6.txt", "c2_7.txt", "c2_8.txt", "c2_9.txt", "c2_10.txt", "c2_11.txt", "c2_12.txt", "c2_13.txt", "c2_14.txt", "c2_15.txt", "c2_16.txt", "c2_17.txt", "c2_18.txt", "c2_19.txt", "c2_20.txt", "c2_20_1.txt", "c2_20_2.txt", "c2_21.txt", "c2_21_1.txt", "c2_21_2.txt", "c2_21_3.txt", "c2_21_4.txt", "c2_22.txt" };
 
 	// factorization "x=p1^e1*p2*..." of a line of the c2 files, sorted (the files don't always sort them); false if malformed
@@ -2330,6 +2493,10 @@ bool TestRangeSieve()
 	num64 numSieveRuns = 0;
 	num64 numBandRuns = 0;
 	num64 numUnknown = 0;
+	num64 numWChecks = 0;
+	num64 numSkippedRanges = 0;
+	double maxWError = 0.0;
+	double minPairW = 1.0;
 	std::vector<num128> found;
 	for (const char* name : files)
 	{
@@ -2413,7 +2580,7 @@ bool TestRangeSieve()
 			{
 				const int S = sums[t];
 				const num128 T = m + n;
-				const long double tn = Num128ToDouble(T) / Num128ToDouble(n);
+				const double tn = Num128ToDouble(T) / Num128ToDouble(n);
 				unsigned int L = 0;
 				{
 					num128 x = n;
@@ -2423,8 +2590,8 @@ bool TestRangeSieve()
 						++L;
 					}
 				}
-				const int lo_fx = static_cast<int>(floorl((logl(tn) - logl(static_cast<long double>(g_tiers[t].rho[L + 1]))) * FX)) - MARGIN;
-				const int hi_fx = static_cast<int>(ceill(logl(tn) * FX)) + MARGIN;
+				const int lo_fx = static_cast<int>(floor((log(tn) - log(g_tiers[t].rho[L + 1])) * FX)) - MARGIN;
+				const int hi_fx = static_cast<int>(ceil(log(tn) * FX)) + MARGIN;
 				if ((S < lo_fx) || (S > hi_fx))
 				{
 					std::cerr << "TestRangeSieve: window rejects " << m << " (tier " << t << ")" << std::endl;
@@ -2609,6 +2776,127 @@ bool TestRangeSieve()
 				}
 			}
 
+			// 4) the range skip (p >= 7 as above; an odd p_hi has N = K n2 with K = g, times 2 if A1 p + B1 is even)
+			if (p >= 7)
+			{
+				num128 g = sumM0 - M0;
+				{
+					num128 b = sumM0;
+					while (b != 0)
+					{
+						const num128 tt = g % b;
+						g = b;
+						b = tt;
+					}
+				}
+				const num128 A1 = (sumM0 - M0) / g;
+				const num128 B1 = sumM0 / g;
+				const unsigned int v = ((LowWord(A1) & 1) && (LowWord(B1) & 1)) ? 1 : 0;
+				// sigma(K): g divides M0
+				num128 sigmaK = 1;
+				{
+					num128 x = g;
+					num128 pk = num128(1) << v;
+					num128 sp = (v ? 3 : 1);
+					while ((LowWord(x) & 1) == 0)
+					{
+						x >>= 1;
+						pk <<= 1;
+						sp += pk;
+					}
+					sigmaK = sp;
+					for (unsigned int i = 0; i + 1 < nf; ++i)
+					{
+						if (primes[i] == 2)
+						{
+							continue;
+						}
+						pk = 1;
+						sp = 1;
+						while ((x % num128(primes[i])) == 0)
+						{
+							x /= primes[i];
+							pk *= primes[i];
+							sp += pk;
+						}
+						sigmaK *= sp;
+					}
+					if (x != 1)
+					{
+						std::cerr << "TestRangeSieve: bad known part for " << m << std::endl;
+						return false;
+					}
+				}
+				auto exactW = [&](num64 q) -> double
+				{
+					const num128 den = ((A1 * q + B1) >> v) * sigmaK;
+					const num128 T = sumM0 * (num128(q) + 1);
+					return (T >= den) ? log1p(Num128ToDouble(T - den) / Num128ToDouble(den)) : log1p(-(Num128ToDouble(den - T) / Num128ToDouble(den)));
+				};
+				// W of SearchRangeSieve at p_hi = q, checked against the exact one
+				auto checkW = [&](num64 q, double& W) -> bool
+				{
+					g_testW = &W;
+					SearchRangeSieve(M0, sumM0, primes, exps, nf - 1, q, q, 0, 1);
+					g_testW = nullptr;
+					const double err = fabs(W - exactW(q));
+					if (!(err <= 1e-12))
+					{
+						std::cerr << "TestRangeSieve: W = " << W << " is off by " << err << " for " << m << " at p_hi = " << q << std::endl;
+						return false;
+					}
+					maxWError = std::max(maxWError, err);
+					++numWChecks;
+					return true;
+				};
+				double W = 0.0;
+				if (!checkW(p, W))
+				{
+					return false;
+				}
+				if (!(exactW(p) >= 0.0) || (W < W_SKIP))
+				{
+					std::cerr << "TestRangeSieve: W = " << W << " (exact: " << exactW(p) << ") for " << m << ", its range would be skipped" << std::endl;
+					return false;
+				}
+				minPairW = std::min(minPairW, W);
+				if (((numPairs % 16) == 1) && (exactW(7) < W_SKIP))
+				{
+					// W grows with p_hi: exactW(2 a + 1) < W_SKIP <= exactW(2 b + 1)
+					num64 a = 3;
+					num64 b = (p - 1) / 2;
+					while (b - a > 1)
+					{
+						const num64 c = a + (b - a) / 2;
+						if (exactW(2 * c + 1) < W_SKIP)
+						{
+							a = c;
+						}
+						else
+						{
+							b = c;
+						}
+					}
+					if (!checkW(2 * a + 1, W) || !checkW(2 * b + 1, W))
+					{
+						return false;
+					}
+					if (exactW(2 * a + 1) < W_SKIP - 1e-12)
+					{
+						// (counted as skipped and not as sieved)
+						const num64 skipped0 = g_RangeSieveStats[6];
+						const num64 sieved0 = g_RangeSieveStats[0];
+						SearchRangeSieve(M0, sumM0, primes, exps, nf - 1, 2 * a + 1, 2 * a + 1, 0, 1);
+						if ((g_RangeSieveStats[6] != skipped0 + 1) || (g_RangeSieveStats[0] != sieved0))
+						{
+							std::cerr << "TestRangeSieve: the range of " << m << " at p_hi = " << (2 * a + 1) << " was not skipped" << std::endl;
+							return false;
+						}
+						++numSkippedRanges;
+					}
+				}
+			}
+
 			// 3) full sieve runs on a short interval around p (every 256th pair; "/test" initializes the prime table up to 2.5e10)
 			if (((numPairs % 256) == 1) && (p < (num64(1) << 32) - (num64(1) << 16)))
 			{
@@ -2775,6 +3063,6 @@ bool TestRangeSieve()
 		++numSieveRuns;
 	}
 
-	std::cout << numFiles << " files, " << numAll << " pairs below the search limit, " << numPairs << " first-stage pairs: " << numWindowChecks << " window checks, " << numSurvivorChecks << " survivor checks, " << numMaskChecks << " with the mask of the range (" << numMaskSkipped << " pairs without), " << numBandChecks << " with a band, " << numSieveRuns << " sieve runs (" << numBandRuns << " through the band), " << numUnknown << " unknown numbers found...";
+	std::cout << numFiles << " files, " << numAll << " pairs below the search limit, " << numPairs << " first-stage pairs: " << numWindowChecks << " window checks, " << numSurvivorChecks << " survivor checks, " << numMaskChecks << " with the mask of the range (" << numMaskSkipped << " pairs without), " << numBandChecks << " with a band, " << numSieveRuns << " sieve runs (" << numBandRuns << " through the band), " << numUnknown << " unknown numbers found, " << numWChecks << " checks of W (error at most " << maxWError << ", smallest W of a pair " << minPairW << "), " << numSkippedRanges << " skipped ranges...";
 	return (numPairs > 0);
 }
