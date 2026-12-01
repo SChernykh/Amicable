@@ -599,9 +599,10 @@ bool OpenCL::Run(int argc, char* argv[], char* startFrom, char* stopAt, unsigned
 	myLargePrimesSieve = myUseSieve && IsLargePrimes;
 	mySieveChunkOffsetArg = myLargePrimesSieve ? 6 : 2;
 	std::string sieve_compiler_options;
+	num64 sieveLocalMemSize = std::min<num64>(deviceLocalMemSize, 65536);
 	if (myUseSieve)
 	{
-		if (!InitSieve(device, std::min<num64>(deviceLocalMemSize, 65536), sieveMaxWorkGroupSize, sieve_compiler_options))
+		if (!InitSieve(device, sieveLocalMemSize, sieveMaxWorkGroupSize, sieve_compiler_options))
 		{
 			return false;
 		}
@@ -800,15 +801,34 @@ bool OpenCL::Run(int argc, char* argv[], char* startFrom, char* stopAt, unsigned
 			{
 				break;
 			}
-			if (!myUseSieve || (mySieve.cfg.wgSize <= sieveMinRetryWorkGroupSize))
+			if (!myUseSieve)
 			{
 				return false;
 			}
-			LOG_ERROR("Trying the sieve with work-group size " << (mySieve.cfg.wgSize / 2) << " and building again");
-			if (!InitSieve(device, std::min<num64>(deviceLocalMemSize, 65536), mySieve.cfg.wgSize / 2, sieve_compiler_options))
+			unsigned int nextWorkGroupSize = mySieve.cfg.wgSize;
+			if (mySieve.cfg.wgSize > sieveMinRetryWorkGroupSize)
+			{
+				nextWorkGroupSize /= 2;
+				LOG_ERROR("Trying the sieve with work-group size " << nextWorkGroupSize << " and building again");
+			}
+			// AMD RX 5000/6000 on macOS: the device offers 64 KB of local memory, but the build fails ("SC failed") when the sieve
+			// uses 46 KB (segments of 1024). With 32 KB the segments are 512.
+			else if (mySieve.localMemSize + 1024 > 32768)
+			{
+				sieveLocalMemSize = 32768;
+				LOG_ERROR("Trying the sieve with 32 KB of local memory and building again");
+			}
+			else
 			{
 				return false;
 			}
+			if (!InitSieve(device, sieveLocalMemSize, nextWorkGroupSize, sieve_compiler_options))
+			{
+				return false;
+			}
+			// (a new program: one whose build failed is not always built again with other options)
+			clReleaseProgram(myProgram);
+			CL_CHECKED_CALL_WITH_RESULT(myProgram, clCreateProgramWithSource, myGPUContext, 2, kernel_sources, nullptr);
 			if (myLargePrimesSieve)
 			{
 				sieve_compiler_options += " -D SIEVE_LARGE_PRIMES";
