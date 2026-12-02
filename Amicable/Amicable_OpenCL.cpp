@@ -336,9 +336,9 @@ int OpenCL::SetKernelSize(int size)
 	{
 		size = 16;
 	}
-	if (size > 23)
+	if (size > 22)
 	{
-		size = 23;
+		size = 22;
 	}
 
 	myPhase1MaxKernelSize = 1U << size;
