@@ -63,6 +63,9 @@ enum SieveGPUParams
 	SieveMaxLaunchesPerRound = 4096,
 };
 
+// Status word of a launch before SieveLaunchDone (which never writes it)
+const unsigned int SieveLaunchNotRun = 0xFFFFFFFFU;
+
 // Fixed-point scale of the sums: 2^26 per unit of natural logarithm
 #define SIEVE_FX 67108864.0
 

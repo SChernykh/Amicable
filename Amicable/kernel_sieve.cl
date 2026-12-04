@@ -604,6 +604,10 @@ void SieveRanges(
 	const ulong Pchunk = P0 + 210UL * (((ulong)(chunkIndex) * chunkSegments) << SIEVE_SEG_SHIFT);
 	if ((Pchunk > p_hi) || (p_lo > p_hi))
 	{
+		if (lid == 0)
+		{
+			atomic_inc(survivorCount + 1);
+		}
 		return;
 	}
 	const uint nseg = (uint)min((((p_hi - Pchunk) / 210) >> SIEVE_SEG_SHIFT) + 1, (ulong)chunkSegments);
@@ -1236,6 +1240,11 @@ R"===(
 		atom_add(timing + (lid >> 5) * 2 + 1, tScan);
 	}
 #endif
+	// completion mark of the work-group (SieveLaunchDone)
+	if (lid == 0)
+	{
+		atomic_inc(survivorCount + 1);
+	}
 }
 )==="
 R"===(
@@ -1245,7 +1254,7 @@ __kernel
 __attribute__((reqd_work_group_size(WORK_GROUP_SIZE, 1, 1)))
 void CheckSieveSurvivors(
 	__global const ulong* survivors,
-	__global const uint* survivorCount,
+	__global uint* survivorCount,
 	const uint survivorCapacity,
 	__global const uchar* candidates,
 	__global const uint* smallPrimes,
@@ -1296,6 +1305,10 @@ void CheckSieveSurvivors(
 			0, phase2_numbers_count, (__global ulong*)phase2_numbers_data, 0
 		);
 	}
+	if (get_local_id(0) == 0)
+	{
+		atomic_inc(survivorCount + 1);
+	}
 }
 #else
 // Exact check of the sieve survivors: primality of p, then the same checks as for every number in SearchMultipleRanges
@@ -1303,7 +1316,7 @@ __kernel
 __attribute__((reqd_work_group_size(WORK_GROUP_SIZE, 1, 1)))
 void CheckSieveSurvivors(
 	__global const ulong* survivors,
-	__global const uint* survivorCount,
+	__global uint* survivorCount,
 	const uint survivorCapacity,
 	__global const ulong* ranges,
 	__global const uint* smallPrimes,
@@ -1430,6 +1443,10 @@ void CheckSieveSurvivors(
 		} while (0);
 		barrier(CLK_LOCAL_MEM_FENCE);
 				}
+		if (get_local_id(0) == 0)
+		{
+			atomic_inc(survivorCount + 1);
+		}
 			}
 
 // x mod r for x < 2^64, r < 2^32, m = floor((2^64 - 1) / r) (Barrett: the quotient estimate is at most 2 too small)
@@ -1614,17 +1631,25 @@ void SieveTestDeferred(
 			survivors[atomic_inc(primeCount)] = s;
 		}
 	}
+	if (get_local_id(0) == 0)
+	{
+		atomic_inc(primeCount + 1);
+	}
 }
 #endif
+)==="
+R"===(
 
 // Runs after every sieve launch and the survivor checks: counts the survivors and the deferred numbers, flags the launch if the
-// survivor buffer (1) or the phase 2 buffer (2) overflowed (then the host runs it again), resets the counters
+// survivor buffer (1) or the phase 2 buffer (2) overflowed (then the host runs it again), resets the counters.
+// Flag 3: not all work-groups of the launch left their completion mark (the second word of the two counters)
 __kernel
 __attribute__((reqd_work_group_size(1, 1, 1)))
-void SieveLaunchDone(__global uint* survivorCount, __global uint* stats, const uint survivorCapacity, const uint launchIndex, __global const uint* phase2_numbers_count, __global uint* deferredCount, __global uint* primeCount)
+void SieveLaunchDone(__global uint* survivorCount, __global uint* stats, const uint survivorCapacity, const uint launchIndex, __global const uint* phase2_numbers_count, __global uint* deferredCount, __global uint* primeCount, const uint expectedDone)
 {
 	const uint count = *survivorCount;
 	const uint deferred = *deferredCount;
+	const uint done = survivorCount[1] + primeCount[1];
 	*primeCount = 0;
 	// survivors of the launch (for the estimates of the host) and the flags
 	const uint countBits = min(count, 0x3FFFFFFFu) << 2;
@@ -1635,6 +1660,10 @@ void SieveLaunchDone(__global uint* survivorCount, __global uint* stats, const u
 	else if (*phase2_numbers_count > PHASE2_MAX_COUNT)
 	{
 		stats[4 + launchIndex] = countBits | 2;
+	}
+	else if (done != expectedDone)
+	{
+		stats[4 + launchIndex] = (min(done, 0x3FFFFFFEu) << 2) | 3;
 	}
 	else
 	{
@@ -1648,6 +1677,8 @@ void SieveLaunchDone(__global uint* survivorCount, __global uint* stats, const u
 	}
 	*survivorCount = 0;
 	*deferredCount = 0;
+	survivorCount[1] = 0;
+	primeCount[1] = 0;
 }
 #endif
 )===";

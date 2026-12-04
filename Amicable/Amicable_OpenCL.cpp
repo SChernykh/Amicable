@@ -865,12 +865,14 @@ bool OpenCL::Run(int argc, char* argv[], char* startFrom, char* stopAt, unsigned
 		}
 		CL_CHECKED_CALL_WITH_RESULT(mySmallPrimesBuf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_ONLY, ReciprocalsTableSize128 * sizeof(unsigned int), 0);
 		CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, mySmallPrimesBuf, CL_TRUE, 0, ReciprocalsTableSize128 * sizeof(unsigned int), smallPrimes.data(), 0, nullptr, nullptr);
+		AddConstTable(mySmallPrimesBuf, smallPrimes.data(), ReciprocalsTableSize128 * sizeof(unsigned int), "small primes");
 		mySmallPrimesHost = smallPrimes;
 	}
 
 	const size_t primeInversesBufSize = sizeof(std::pair<num64, num64>) * ReciprocalsTableSize128;
 	CL_CHECKED_CALL_WITH_RESULT(myPrimeInversesBuf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_ONLY, primeInversesBufSize, 0);
 	CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, myPrimeInversesBuf, CL_TRUE, 0, primeInversesBufSize, PrimeInverses, 0, nullptr, nullptr);
+	AddConstTable(myPrimeInversesBuf, PrimeInverses, primeInversesBufSize, "prime inverses");
 
 	{
 		const size_t primeReciprocalsBufSize = sizeof(std::pair<num64, num64>) * ReciprocalsTableSize128;
@@ -884,6 +886,7 @@ bool OpenCL::Run(int argc, char* argv[], char* startFrom, char* stopAt, unsigned
 			r[i].second = (GetNthPrime(i) << 32) + (num64(PrimeReciprocals[i].increment) << 8) + num64(PrimeReciprocals[i].shift);
 		}
 		CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, myPrimeReciprocalsBuf, CL_TRUE, 0, primeReciprocalsBufSize, r.data(), 0, nullptr, nullptr);
+		AddConstTable(myPrimeReciprocalsBuf, r.data(), primeReciprocalsBufSize, "prime reciprocals");
 	}
 
 	{
@@ -910,6 +913,7 @@ bool OpenCL::Run(int argc, char* argv[], char* startFrom, char* stopAt, unsigned
 		const size_t PQ_BufSize = sizeof(std::pair<num64, num64>) * pq.size();
 		CL_CHECKED_CALL_WITH_RESULT(myPQ_Buf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_ONLY, PQ_BufSize, 0);
 		CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, myPQ_Buf, CL_TRUE, 0, PQ_BufSize, pq.data(), 0, nullptr, nullptr);
+		AddConstTable(myPQ_Buf, pq.data(), PQ_BufSize, "PQ");
 	}
 
 	{
@@ -928,6 +932,7 @@ bool OpenCL::Run(int argc, char* argv[], char* startFrom, char* stopAt, unsigned
 		}
 		CL_CHECKED_CALL_WITH_RESULT(myPowerOf2SumInverses_Buf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_ONLY, sizeof(powerOf2Inverses), 0);
 		CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, myPowerOf2SumInverses_Buf, CL_TRUE, 0, sizeof(powerOf2Inverses), powerOf2Inverses, 0, nullptr, nullptr);
+		AddConstTable(myPowerOf2SumInverses_Buf, powerOf2Inverses, sizeof(powerOf2Inverses), "sum inverses of powers of 2");
 	}
 
 	{
@@ -940,6 +945,7 @@ bool OpenCL::Run(int argc, char* argv[], char* startFrom, char* stopAt, unsigned
 
 		CL_CHECKED_CALL_WITH_RESULT(myPowersOfP_128SumInverses_offsets_Buf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_ONLY, sizeof(unsigned int) * ReciprocalsTableSize128, 0);
 		CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, myPowersOfP_128SumInverses_offsets_Buf, CL_TRUE, 0, sizeof(unsigned int) * ReciprocalsTableSize128, offsets.data(), 0, nullptr, nullptr);
+		AddConstTable(myPowersOfP_128SumInverses_offsets_Buf, offsets.data(), sizeof(unsigned int) * ReciprocalsTableSize128, "offsets of the sum inverses of powers of p");
 
 		std::vector<num64> inverses;
 		inverses.resize(PowersOfP_128DivisibilityData_count * 4);
@@ -953,13 +959,16 @@ bool OpenCL::Run(int argc, char* argv[], char* startFrom, char* stopAt, unsigned
 
 		CL_CHECKED_CALL_WITH_RESULT(myPowersOfP_128SumInverses_Buf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_ONLY, sizeof(num64) * 4 * PowersOfP_128DivisibilityData_count, 0);
 		CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, myPowersOfP_128SumInverses_Buf, CL_TRUE, 0, sizeof(num64) * 4 * PowersOfP_128DivisibilityData_count, inverses.data(), 0, nullptr, nullptr);
+		AddConstTable(myPowersOfP_128SumInverses_Buf, inverses.data(), sizeof(num64) * 4 * PowersOfP_128DivisibilityData_count, "sum inverses of powers of p");
 	}
 
 	CL_CHECKED_CALL_WITH_RESULT(myPrimeInverses_128_Buf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_ONLY, sizeof(num128) * ReciprocalsTableSize128, 0);
 	CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, myPrimeInverses_128_Buf, CL_TRUE, 0, sizeof(num128) * ReciprocalsTableSize128, PrimeInverses128, 0, nullptr, nullptr);
+	AddConstTable(myPrimeInverses_128_Buf, PrimeInverses128, sizeof(num128) * ReciprocalsTableSize128, "128-bit prime inverses");
 
 	CL_CHECKED_CALL_WITH_RESULT(mySumEstimates_128_Buf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_ONLY, sizeof(num64) * ReciprocalsTableSize128 / 16, 0);
 	CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, mySumEstimates_128_Buf, CL_TRUE, 0, sizeof(num64) * ReciprocalsTableSize128 / 16, SumEstimates128, 0, nullptr, nullptr);
+	AddConstTable(mySumEstimates_128_Buf, SumEstimates128, sizeof(num64) * ReciprocalsTableSize128 / 16, "sum estimates");
 
 	CL_CHECKED_CALL_WITH_RESULT(myRangesTable_Buf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_ONLY, sizeof(RangeDataGPU) * myMaxRangesCount, 0);
 	CL_CHECKED_CALL_WITH_RESULT(myRangesLookupTable_Buf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_ONLY, sizeof(LookupDataGPU) * myMaxLookupTableSize, 0);
@@ -982,6 +991,10 @@ bool OpenCL::Run(int argc, char* argv[], char* startFrom, char* stopAt, unsigned
 	if (Test() && TestLargestPrimePower() && (!myUseSieve || TestSieveStartup()))
 	{
 		LOG_ERROR("Self-test passed");
+		if (!VerifyConstTables("after the self-test"))
+		{
+			return false;
+		}
 	}
 	else
 	{
@@ -999,6 +1012,7 @@ bool OpenCL::Run(int argc, char* argv[], char* startFrom, char* stopAt, unsigned
 		{
 			const num64 BufSize = std::min<num64>(1ULL << ChunkSizeShift, myMainBufferSize - totalSize);
 			CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, myMainBuffers[i], CL_TRUE, 0, BufSize, myMainBufferData + totalSize, 0, nullptr, nullptr);
+			AddConstTable(myMainBuffers[i], myMainBufferData + totalSize, BufSize, "candidates");
 			totalSize += BufSize;
 		}
 
@@ -1115,7 +1129,19 @@ bool OpenCL::Run(int argc, char* argv[], char* startFrom, char* stopAt, unsigned
 			}
 		}
 	}
+	if (result && !VerifyConstTables("at the end"))
+	{
+		result = false;
+	}
 	LOG(1, "\nWork unit finished in " << std::setprecision(6) << t.getElapsedTime() << " seconds, " << myNumbersProcessedTotal << " numbers processed\n");
+	{
+		num64 words = 0;
+		for (const ConstTable& c : myConstTables)
+		{
+			words += c.words;
+		}
+		std::cerr << "Table checksums: " << myConstTables.size() << " tables (" << (words >> 18) << " MB), verified on the GPU " << myConstTableChecks << " times" << std::endl;
+	}
 	// (the statistics of all pipelines in pipeline 0)
 	for (int i = 1; i < myNumPipes; ++i)
 	{
@@ -1717,6 +1743,72 @@ bool OpenCL::FillUint(cl_mem buf, cl_uint value, cl_uint count)
 	const size_t globalSize = std::min<size_t>((static_cast<size_t>(count) + 255) / 256 * 256, size_t(1) << 20);
 	CL_CHECKED_CALL(setKernelArguments, P().myFillUint, buf, value, count);
 	CL_CHECKED_CALL(clEnqueueNDRangeKernel, P().myQueue, P().myFillUint, 1, nullptr, &globalSize, nullptr, 0, nullptr, nullptr);
+	return true;
+}
+
+// Checksum of a table of 32-bit words: the sum of a mixed (index, word) over all words (kernel.cl: TableChecksum adds the same terms)
+num64 OpenCL::TableChecksum(const void* data, size_t words)
+{
+	num64 s = 0;
+	for (size_t i = 0; i < words; ++i)
+	{
+		cl_uint w;
+		memcpy(&w, static_cast<const unsigned char*>(data) + i * sizeof(w), sizeof(w));
+		num64 x = ((static_cast<num64>(i) << 32) | w) + 0x9E3779B97F4A7C15ULL;
+		x ^= x >> 30;
+		x *= 0xBF58476D1CE4E5B9ULL;
+		x ^= x >> 27;
+		x *= 0x94D049BB133111EBULL;
+		x ^= x >> 31;
+		s += x;
+	}
+	return s;
+}
+
+// data: what was uploaded to buf (size bytes; the last size % 4 bytes are not covered)
+void OpenCL::AddConstTable(cl_mem buf, const void* data, size_t size, const char* name)
+{
+	const size_t words = size / sizeof(cl_uint);
+	if (buf && (words > 0) && (words <= 0xFFFFFFFFU))
+	{
+		myConstTables.push_back(ConstTable{ buf, static_cast<cl_uint>(words), TableChecksum(data, words), name });
+	}
+}
+
+// The GPU computes the checksums of the tables (queue of pipeline P()); false if one differs from the host's
+bool OpenCL::VerifyConstTables(const char* when)
+{
+	std::vector<num64> sums(TableSumItems);
+	const size_t globalSize = TableSumItems;
+	for (const ConstTable& t : myConstTables)
+	{
+		std::fill(sums.begin(), sums.end(), 0);
+		CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, P().myTableSumsBuf, CL_TRUE, 0, sizeof(num64) * TableSumItems, sums.data(), 0, nullptr, nullptr);
+		for (cl_uint first = 0; first < t.words;)
+		{
+			const cl_uint count = std::min<cl_uint>(TablePieceWords, t.words - first);
+			CL_CHECKED_CALL(setKernelArguments, P().myTableChecksum, t.buf, first, count, P().myTableSumsBuf);
+			CL_CHECKED_CALL(clEnqueueNDRangeKernel, P().myQueue, P().myTableChecksum, 1, nullptr, &globalSize, nullptr, 0, nullptr, nullptr);
+			first += count;
+		}
+		cl_event event = nullptr;
+		CL_CHECKED_CALL(clEnqueueReadBuffer, P().myQueue, P().myTableSumsBuf, CL_FALSE, 0, sizeof(num64) * TableSumItems, sums.data(), 0, nullptr, &event);
+		if (!WaitForQueue(P().myQueue, event))
+		{
+			return false;
+		}
+		num64 sum = 0;
+		for (num64 k : sums)
+		{
+			sum += k;
+		}
+		if (sum != t.sum)
+		{
+			LOG_ERROR("Table checksum " << when << ": \"" << t.name << "\" (" << t.words << " words) gives " << sum << " on the GPU, " << t.sum << " was uploaded. The GPU's memory or its arithmetic is not reliable");
+			return false;
+		}
+	}
+	++myConstTableChecks;
 	return true;
 }
 
@@ -3231,6 +3323,11 @@ bool OpenCL::SaveProgressForRanges(const SieveRangeKey& r, num64 offset, num64 n
 
 	if (boinc_time_to_checkpoint())
 	{
+		// (no checkpoint after work with damaged tables)
+		if (!VerifyConstTables("at a checkpoint"))
+		{
+			return false;
+		}
 		std::stringstream s;
 		std::string checkpoint_name, data;
 
@@ -3280,6 +3377,10 @@ bool OpenCL::SaveProgressForLargePrimes(num64 firstPrime, num64 lastPrime, num64
 
 	if (queueEmpty && boinc_time_to_checkpoint())
 	{
+		if (!VerifyConstTables("at a checkpoint"))
+		{
+			return false;
+		}
 		std::stringstream s;
 		std::string checkpoint_name, data;
 
@@ -3423,6 +3524,7 @@ bool OpenCL::CreatePipeKernels()
 	CL_CHECKED_CALL_WITH_RESULT(P().myPhase2BucketScatter, clCreateKernel, myProgram, "Phase2BucketScatter");
 	CL_CHECKED_CALL_WITH_RESULT(P().myPhase2Prefilter, clCreateKernel, myProgram, "Phase2Prefilter");
 	CL_CHECKED_CALL_WITH_RESULT(P().myFillUint, clCreateKernel, myProgram, "FillUint");
+	CL_CHECKED_CALL_WITH_RESULT(P().myTableChecksum, clCreateKernel, myProgram, "TableChecksum");
 	CL_CHECKED_CALL_WITH_RESULT(P().myCopyNumbers, clCreateKernel, myProgram, "CopyNumbers");
 	CL_CHECKED_CALL_WITH_RESULT(P().myPhase2BucketsBuf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_WRITE, sizeof(cl_uint) * Phase2Buckets, 0);
 	return true;
@@ -3435,6 +3537,7 @@ bool OpenCL::CreatePipeBuffers()
 	CL_CHECKED_CALL_WITH_RESULT(P().myPhase2_numbers_count_buf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_WRITE, sizeof(unsigned int) * 2, 0);
 	CL_CHECKED_CALL_WITH_RESULT(P().myPhase3_numbers_count_buf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_WRITE, sizeof(num64), 0);
 	CL_CHECKED_CALL_WITH_RESULT(P().myAmicable_numbers_count_buf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_WRITE, sizeof(num64), 0);
+	CL_CHECKED_CALL_WITH_RESULT(P().myTableSumsBuf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_WRITE, sizeof(num64) * TableSumItems, 0);
 
 	CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, P().myPhase1_offset_to_resume_buf, CL_TRUE, 0, sizeof(num64), ourZeroBuf, 0, nullptr, nullptr);
 	CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, P().myPhase2_numbers_count_buf, CL_TRUE, 0, sizeof(unsigned int) * 2, ourZeroBuf, 0, nullptr, nullptr);
@@ -3479,7 +3582,7 @@ void OpenCL::ReleasePipe()
 	SievePipe& p = P();
 	const cl_kernel kernels[] = { p.mySieveRanges, p.mySieveRangesKill, p.myCheckSieveSurvivors, p.mySieveLaunchDone, p.mySieveTestDeferred,
 		p.myCheckSieveSurvivorsPrime, p.mySieveBand, p.myCheckPairPhase2, p.myCheckPairPhase3, p.myCheckPairPhase3Wide, p.myPhase2BucketCount,
-		p.myPhase2BucketScatter, p.myPhase2Prefilter, p.myFillUint, p.myCopyNumbers };
+		p.myPhase2BucketScatter, p.myPhase2Prefilter, p.myFillUint, p.myCopyNumbers, p.myTableChecksum };
 	for (cl_kernel k : kernels)
 	{
 		if (k) clReleaseKernel(k);
@@ -3487,7 +3590,8 @@ void OpenCL::ReleasePipe()
 	const cl_mem buffers[] = { p.myPhase2BucketsBuf, p.myPhase1_offset_to_resume_buf, p.myPhase2_numbers_count_buf, p.myPhase2_numbers_buf,
 		p.myPhase3_numbers_count_buf, p.myPhase3_numbers_buf, p.myPhase3WideStatusBuf, p.myPhase3BacklogBuf, p.myAmicable_numbers_count_buf,
 		p.myAmicable_numbers_data_buf, p.mySieveRangesBuf, p.mySieveChunksBuf, p.mySurvivorCountBuf, p.mySurvivorsBuf, p.mySieveStatsBuf,
-		p.mySieveDeferredCountBuf, p.mySieveDeferredListBuf, p.mySieveBandTableBuf, p.mySieveBandBitmapBuf, p.mySievePrimeCountBuf };
+		p.mySieveDeferredCountBuf, p.mySieveDeferredListBuf, p.mySieveBandTableBuf, p.mySieveBandBitmapBuf, p.mySievePrimeCountBuf,
+		p.myTableSumsBuf };
 	for (cl_mem b : buffers)
 	{
 		if (b) clReleaseMemObject(b);
@@ -3534,28 +3638,31 @@ bool OpenCL::CreateSieveTables()
 		cl_mem* buf;
 		const void* data;
 		size_t size;
+		const char* name;
 	};
 	const TableBuf tables[] = {
-		{ &mySievePrimeRecsBuf, mySieve.primeRecs.data(), mySieve.primeRecs.size() * sizeof(unsigned int) },
-		{ &mySieveModRecsBuf, mySieve.modRecs.data(), mySieve.modRecs.size() * sizeof(unsigned int) },
-		{ &mySieveModRecs2Buf, mySieve.modRecs2.data(), mySieve.modRecs2.size() * sizeof(unsigned int) },
-		{ &mySieveTtabBuf, mySieve.Ttab.data(), mySieve.Ttab.size() * sizeof(int) },
-		{ &mySieveTasksBuf, mySieve.tasks.data(), mySieve.tasks.size() * sizeof(unsigned int) },
-		{ &mySieveTierInfoBuf, mySieve.tierInfo.data(), mySieve.tierInfo.size() * sizeof(unsigned int) },
-		{ &mySieveWheelTabsBuf, mySieve.wheelTabs.data(), mySieve.wheelTabs.size() * sizeof(unsigned int) },
-		{ &mySieveModTaskIdxBuf, mySieve.modTaskIdx.data(), mySieve.modTaskIdx.size() * sizeof(unsigned int) },
-		{ &mySieveModTaskListBuf, mySieve.modTaskList.data(), mySieve.modTaskList.size() * sizeof(unsigned int) },
+		{ &mySievePrimeRecsBuf, mySieve.primeRecs.data(), mySieve.primeRecs.size() * sizeof(unsigned int), "sieve primes" },
+		{ &mySieveModRecsBuf, mySieve.modRecs.data(), mySieve.modRecs.size() * sizeof(unsigned int), "sieve moduli" },
+		{ &mySieveModRecs2Buf, mySieve.modRecs2.data(), mySieve.modRecs2.size() * sizeof(unsigned int), "sieve moduli 2" },
+		{ &mySieveTtabBuf, mySieve.Ttab.data(), mySieve.Ttab.size() * sizeof(int), "sieve T" },
+		{ &mySieveTasksBuf, mySieve.tasks.data(), mySieve.tasks.size() * sizeof(unsigned int), "sieve tasks" },
+		{ &mySieveTierInfoBuf, mySieve.tierInfo.data(), mySieve.tierInfo.size() * sizeof(unsigned int), "sieve tiers" },
+		{ &mySieveWheelTabsBuf, mySieve.wheelTabs.data(), mySieve.wheelTabs.size() * sizeof(unsigned int), "sieve wheels" },
+		{ &mySieveModTaskIdxBuf, mySieve.modTaskIdx.data(), mySieve.modTaskIdx.size() * sizeof(unsigned int), "sieve task index" },
+		{ &mySieveModTaskListBuf, mySieve.modTaskList.data(), mySieve.modTaskList.size() * sizeof(unsigned int), "sieve task list" },
 	};
 	for (const TableBuf& t : tables)
 	{
 		CL_CHECKED_CALL_WITH_RESULT(*t.buf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_ONLY, t.size, 0);
 		CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, *t.buf, CL_TRUE, 0, t.size, t.data, 0, nullptr, nullptr);
+		AddConstTable(*t.buf, t.data, t.size, t.name);
 	}
 	if (!myLargePrimesSieve)
 	{
 		// the base-2 strong pseudoprimes below 2^32 (Spsp2Table.h) for the primality test of p (kernel.cl: SieveIsPrimeList)
 		CL_CHECKED_CALL_WITH_RESULT(mySpsp2Buf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_ONLY, sizeof(g_Spsp2Below2_32), 0);
 		CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, mySpsp2Buf, CL_TRUE, 0, sizeof(g_Spsp2Below2_32), g_Spsp2Below2_32, 0, nullptr, nullptr);
+		AddConstTable(mySpsp2Buf, g_Spsp2Below2_32, sizeof(g_Spsp2Below2_32), "pseudoprimes");
 	}
 
 	mySieveBatch.ranges.reserve(static_cast<size_t>(mySieveMaxRanges) * SieveRangeStride);
@@ -3647,7 +3754,7 @@ bool OpenCL::CreateSievePipeBuffers()
 	}
 
 	CL_CHECKED_CALL_WITH_RESULT(P().mySieveStatsBuf, clCreateBufferLogged, __LINE__, myGPUContext, CL_MEM_READ_WRITE, sizeof(cl_uint) * (SieveStatsHeader + SieveMaxLaunchesPerRound), 0);
-	CL_CHECKED_CALL(setKernelArguments, P().mySieveLaunchDone, P().mySurvivorCountBuf, P().mySieveStatsBuf, mySurvivorCapacity, 0U, P().myPhase2_numbers_count_buf, P().mySieveDeferredCountBuf, P().mySievePrimeCountBuf);
+	CL_CHECKED_CALL(setKernelArguments, P().mySieveLaunchDone, P().mySurvivorCountBuf, P().mySieveStatsBuf, mySurvivorCapacity, 0U, P().myPhase2_numbers_count_buf, P().mySieveDeferredCountBuf, P().mySievePrimeCountBuf, 0U);
 
 	if (myLargePrimesSieve)
 	{
@@ -4824,15 +4931,20 @@ bool OpenCL::RunSieveLaunches(unsigned int chunkBegin, unsigned int chunkEnd, un
 			}
 		}
 
-		// statistics (survivors, overflow flags of the launches) and the survivor counter (which starts with the extra survivors)
+		// statistics (survivors, overflow flags of the launches) and the survivor counter (which starts with the extra survivors).
+		// The status words start with a value that SieveLaunchDone never writes, the completion marks with 0.
 		stats.assign(SieveStatsHeader + launches.size(), 0);
+		std::fill(stats.begin() + SieveStatsHeader, stats.end(), SieveLaunchNotRun);
 		const cl_uint startCount = extraPending ? numExtra : 0;
+		const cl_uint startCounters[2] = { startCount, 0 };
+		const cl_uint zeroMark = 0;
 		if (extraPending && !firstRound)
 		{
 			CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, P().mySurvivorsBuf, CL_FALSE, 0, numExtra * sizeof(num64), batch->extra.data(), 0, nullptr, nullptr);
 		}
 		CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, P().mySieveStatsBuf, CL_FALSE, 0, stats.size() * sizeof(cl_uint), stats.data(), 0, nullptr, nullptr);
-		CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, P().mySurvivorCountBuf, CL_TRUE, 0, sizeof(startCount), &startCount, 0, nullptr, nullptr);
+		CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, P().mySievePrimeCountBuf, CL_FALSE, sizeof(cl_uint), sizeof(zeroMark), &zeroMark, 0, nullptr, nullptr);
+		CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, P().mySurvivorCountBuf, CL_TRUE, 0, sizeof(startCounters), startCounters, 0, nullptr, nullptr);
 
 		for (size_t i = 0; i < launches.size(); ++i)
 		{
@@ -4841,11 +4953,23 @@ bool OpenCL::RunSieveLaunches(unsigned int chunkBegin, unsigned int chunkEnd, un
 			cl_event e1 = nullptr;
 			cl_event e2 = nullptr;
 			++P().mySieveStatLaunches;
+			// Development aids, for launch <n> of the pipeline (the self-test's launches count): AMICABLE_TEST_SKIP_SIEVE=<n> and
+			// AMICABLE_TEST_SKIP_DONE=<n> leave out its sieve kernel or its SieveLaunchDone, AMICABLE_TEST_CORRUPT_TABLE=<n> changes
+			// the last word of the first table before it
+			static const num64 testSkipSieve = DevEnv("AMICABLE_TEST_SKIP_SIEVE") ? StrToNumber(DevEnv("AMICABLE_TEST_SKIP_SIEVE")) : 0;
+			static const num64 testSkipDone = DevEnv("AMICABLE_TEST_SKIP_DONE") ? StrToNumber(DevEnv("AMICABLE_TEST_SKIP_DONE")) : 0;
+			static const num64 testCorruptTable = DevEnv("AMICABLE_TEST_CORRUPT_TABLE") ? StrToNumber(DevEnv("AMICABLE_TEST_CORRUPT_TABLE")) : 0;
+			if (testCorruptTable && (P().mySieveStatLaunches == testCorruptTable) && !myConstTables.empty())
+			{
+				const cl_uint word = 0x12345678;
+				const ConstTable& c = myConstTables.front();
+				CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, c.buf, CL_TRUE, sizeof(word) * (c.words - 1), sizeof(word), &word, 0, nullptr, nullptr);
+			}
 			for (unsigned int k = c; k < c + n; ++k)
 			{
 				P().mySieveStatLaunchedPositions += positionsPerChunk ? positionsPerChunk : (static_cast<num64>(batch->chunks[k * 4 + 2]) * mySieve.cfg.segJ * SievePositionsPerJ);
 			}
-			if (n > 0)
+			if ((n > 0) && !(testSkipSieve && (P().mySieveStatLaunches == testSkipSieve)))
 			{
 				const size_t globalSize = static_cast<size_t>(n) * localSize;
 				const cl_kernel kernel = ((c < killChunks) && P().mySieveRangesKill) ? P().mySieveRangesKill : P().mySieveRanges;
@@ -4926,8 +5050,14 @@ bool OpenCL::RunSieveLaunches(unsigned int chunkBegin, unsigned int chunkEnd, un
 				if (e4) check2Events.push_back(e4);
 			}
 			const cl_uint launchIndex = static_cast<cl_uint>(i);
+			// completion marks: one per work-group of the sieve and of the survivor checks
+			const cl_uint expectedDone = static_cast<cl_uint>(n + (checkGlobalSize / checkLocalSize) * (P().mySieveTestDeferred ? 3 : 1));
 			CL_CHECKED_CALL(clSetKernelArg, P().mySieveLaunchDone, 3, sizeof(launchIndex), &launchIndex);
-			CL_CHECKED_CALL(clEnqueueTask, P().myQueue, P().mySieveLaunchDone, 0, nullptr, nullptr);
+			CL_CHECKED_CALL(clSetKernelArg, P().mySieveLaunchDone, 7, sizeof(expectedDone), &expectedDone);
+			if (!(testSkipDone && (P().mySieveStatLaunches == testSkipDone)))
+			{
+				CL_CHECKED_CALL(clEnqueueTask, P().myQueue, P().mySieveLaunchDone, 0, nullptr, nullptr);
+			}
 			CL_CHECKED_CALL(clFlush, P().myQueue);
 			if (e1) sieveEvents.push_back(e1);
 			if (e2) checkEvents.push_back(e2);
@@ -4964,6 +5094,20 @@ bool OpenCL::RunSieveLaunches(unsigned int chunkBegin, unsigned int chunkEnd, un
 			{
 				const cl_uint flag = stats[SieveStatsHeader + i] & 3;
 				const cl_uint launchSurvivors = stats[SieveStatsHeader + i] >> 2;
+				if (flag == 3)
+				{
+					// (no retry: the GPU dropped work without an error)
+					if (stats[SieveStatsHeader + i] == SieveLaunchNotRun)
+					{
+						LOG_ERROR("Sieve: launch " << i << " of " << launches.size() << " did not run on the GPU (no status from SieveLaunchDone)");
+					}
+					else
+					{
+						const size_t groups = (launches[i].second - launches[i].first) + (checkGlobalSize / checkLocalSize) * (P().mySieveTestDeferred ? 3 : 1);
+						LOG_ERROR("Sieve: launch " << i << " of " << launches.size() << " was not completed by the GPU: " << launchSurvivors << " of " << groups << " work-groups finished");
+					}
+					return false;
+				}
 				if (i == 0)
 				{
 					// (the launch that had the extra survivors)

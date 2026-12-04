@@ -2393,6 +2393,23 @@ __kernel void FillUint(__global uint* buf, const uint value, const uint count)
 	}
 }
 
+// Adds the checksum terms of the words [first, first + count) of a table to sums (OpenCL::TableChecksum is the same on the host)
+__kernel void TableChecksum(__global const uint* data, const uint first, const uint count, __global ulong* sums)
+{
+	ulong s = 0;
+	for (uint i = get_global_id(0); i < count; i += get_global_size(0))
+	{
+		ulong x = (((ulong)(first + i) << 32) | data[first + i]) + 0x9E3779B97F4A7C15UL;
+		x ^= x >> 30;
+		x *= 0xBF58476D1CE4E5B9UL;
+		x ^= x >> 27;
+		x *= 0x94D049BB133111EBUL;
+		x ^= x >> 31;
+		s += x;
+	}
+	sums[get_global_id(0)] += s;
+}
+
 // Copies count numbers of phases 2 and 3 (4 ulongs each) from src + srcOffset to dst + dstOffset (OpenCL::CopyNumbers)
 __kernel void CopyNumbers(__global const ulong4* src, const uint srcOffset, __global ulong4* dst, const uint dstOffset, const uint count)
 {

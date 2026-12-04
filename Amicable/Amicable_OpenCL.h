@@ -142,6 +142,7 @@ struct SievePipe
 	cl_kernel myPhase2BucketScatter = nullptr;
 	cl_kernel myPhase2Prefilter = nullptr;
 	cl_kernel myFillUint = nullptr;                  // kernel.cl: FillUint (instead of clEnqueueFillBuffer)
+	cl_kernel myTableChecksum = nullptr;             // kernel.cl: TableChecksum
 	cl_kernel myCopyNumbers = nullptr;               // kernel.cl: CopyNumbers (instead of clEnqueueCopyBuffer)
 
 	// buffers of a batch
@@ -165,6 +166,7 @@ struct SievePipe
 	cl_mem mySieveBandTableBuf = nullptr;            // SieveBandEntry uints per band chunk, for all launches of a round
 	cl_mem mySieveBandBitmapBuf = nullptr;           // the index of the smallest band prime of every position of the band chunks of a launch
 	cl_mem mySievePrimeCountBuf = nullptr;           // survivors with a prime p (SieveTestDeferred)
+	cl_mem myTableSumsBuf = nullptr;                 // partial sums of TableChecksum
 
 	// numbers of phase 3 that are collected in the sieve batches (RunPhase3)
 	unsigned int myPhase3BacklogCount = 0;
@@ -336,6 +338,26 @@ private:
 	void CleanupRanges();
 
 	bool SaveFoundNumbers();
+
+	// Tables that are uploaded once and only read afterwards: checksum of the host before the upload, computed again by the GPU after
+	// the self-test, before every checkpoint and at the end. A difference fails the work unit.
+	enum
+	{
+		TableSumItems = 1024,       // work-items of TableChecksum, one partial sum each
+		TablePieceWords = 1 << 22,  // words per launch of TableChecksum (short launches)
+	};
+	struct ConstTable
+	{
+		cl_mem buf;
+		cl_uint words;
+		num64 sum;
+		const char* name;
+	};
+	std::vector<ConstTable> myConstTables;
+	unsigned int myConstTableChecks = 0;
+	static num64 TableChecksum(const void* data, size_t words);
+	void AddConstTable(cl_mem buf, const void* data, size_t size, const char* name);
+	bool VerifyConstTables(const char* when);
 	bool SaveProgressForRanges(const RangeData& r, num64 offset, num64 numbersProcessed = ~num64(0));
 	bool SaveProgressForRanges(const SieveRangeKey& r, num64 offset, num64 numbersProcessed = ~num64(0));
 	// resets the counter of found numbers and sets the capacity of their buffer
