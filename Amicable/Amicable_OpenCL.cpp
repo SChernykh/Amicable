@@ -5073,8 +5073,16 @@ bool OpenCL::RunSieveLaunches(unsigned int chunkBegin, unsigned int chunkEnd, un
 
 			// survivors of the launches that didn't overflow; the overflowed launches are run again (their survivors that were checked
 			// are checked again, found numbers are deduplicated at the end)
+			// Development aid: AMICABLE_TEST_CORRUPT_STATS=<n> changes the total of the round of launch <n> of the pipeline
+			static const num64 testCorruptStats = DevEnv("AMICABLE_TEST_CORRUPT_STATS") ? StrToNumber(DevEnv("AMICABLE_TEST_CORRUPT_STATS")) : 0;
+			if (testCorruptStats && (P().mySieveStatLaunches >= testCorruptStats) && (P().mySieveStatLaunches - launches.size() < testCorruptStats))
+			{
+				stats[1] += 17480;
+			}
 			const num64 roundMeasured = (static_cast<num64>(stats[1]) << 32) + stats[0];
 			survivors += roundMeasured;
+			// (survivors of the launches without a flag, as each of them reported: must add up to the total of the round)
+			num64 launchTotal = 0;
 			unsigned int numOverflows[3] = {};
 			num64 donePositions = 0;
 			num64 minOverflowPositions = ~num64(0);
@@ -5151,6 +5159,12 @@ bool OpenCL::RunSieveLaunches(unsigned int chunkBegin, unsigned int chunkEnd, un
 				}
 				else
 				{
+					launchTotal += launchSurvivors;
+					if (launchSurvivors > positions + ((i == 0) ? startCount : 0))
+					{
+						LOG_ERROR("Sieve: the GPU reported " << launchSurvivors << " survivors of a launch with " << positions << " positions. The GPU's memory is corrupted (was the GPU reset by its driver?)");
+						return false;
+					}
 					donePositions += positions;
 					groupMeasured[group] += launchSurvivors;
 					groupExpected[group] += expected;
@@ -5159,6 +5173,12 @@ bool OpenCL::RunSieveLaunches(unsigned int chunkBegin, unsigned int chunkEnd, un
 						groupPredicted2[group] += chunkPhase2(launches[i].first, expected * chunkScale(launches[i].first));
 					}
 				}
+			}
+
+			if (launchTotal != roundMeasured)
+			{
+				LOG_ERROR("Sieve: the GPU's survivor total of a round is " << roundMeasured << ", but its launches add up to " << launchTotal << ". The GPU's memory is corrupted (was the GPU reset by its driver?)");
+				return false;
 			}
 
 			// Measured survivors relative to the estimate: after an overflow at least twice what overflowed the buffer
