@@ -272,11 +272,17 @@ FORCEINLINE void HiResSleep(const double ms)
 	}
 }
 
+// Unnamed (sem_init) where it exists: a named one needs a name in /dev/shm, which snap's confinement refuses (errno 13).
+// macOS has only named semaphores.
 class Semaphore
 {
 public:
 	Semaphore();
+#ifdef __APPLE__
 	FORCEINLINE ~Semaphore() { sem_close(mySemaphore); sem_unlink(myName); }
+#else
+	FORCEINLINE ~Semaphore() { sem_destroy(mySemaphore); }
+#endif
 
 	FORCEINLINE bool Signal() { return (sem_post(mySemaphore) == 0); }
 
@@ -297,7 +303,11 @@ public:
 	}
 
 private:
+#ifdef __APPLE__
 	char myName[NAME_MAX];
+#else
+	sem_t myUnnamed;
+#endif
 	sem_t* mySemaphore;
 };
 

@@ -115,6 +115,16 @@ void HiResSleep(const double ms)
 
 #elif __GNUG__ // Linux, Mac OS
 
+#ifndef __APPLE__
+NOINLINE Semaphore::Semaphore() : mySemaphore(&myUnnamed)
+{
+	if (sem_init(mySemaphore, 0, 0) != 0)
+	{
+		std::cerr << "Failed to create semaphore, errno " << errno << std::endl;
+		boinc_finish(-1);
+	}
+}
+#else
 NOINLINE Semaphore::Semaphore() : mySemaphore(SEM_FAILED)
 {
 	timespec ts;
@@ -134,6 +144,7 @@ NOINLINE Semaphore::Semaphore() : mySemaphore(SEM_FAILED)
 		error_code = errno;
 	}
 }
+#endif
 
 #else
 static_assert(false, "This compiler is not supported");
