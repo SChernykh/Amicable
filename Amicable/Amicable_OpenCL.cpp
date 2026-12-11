@@ -75,6 +75,12 @@ enum
 #define CL_CHECKED_CALL(FUNC, ...) do { const cl_int ciErrNum = FUNC(__VA_ARGS__); if (ciErrNum != CL_SUCCESS) { LOG_ERROR(#FUNC" returned error " << ciErrNum); return false; } } while (0)
 #define CL_CHECKED_CALL_WITH_RESULT(result, FUNC, ...) do { cl_int ciErrNum; result = FUNC(__VA_ARGS__, &ciErrNum); if (ciErrNum != CL_SUCCESS) { LOG_ERROR(#FUNC" returned error " << ciErrNum); return false; } } while (0)
 
+// Apple's OpenCL started the next sieve launch before SieveLaunchDone had finished (Intel Macs with Polaris GPUs: completion marks
+// of two launches mixed up, never in the first launch of a round): RunSieveLaunches waits for SieveLaunchDone explicitly
+#if defined(__APPLE__) && !defined(AMICABLE_SIEVE_EXPLICIT_ORDER)
+#define AMICABLE_SIEVE_EXPLICIT_ORDER
+#endif
+
 unsigned char* OpenCL::ourZeroBuf = nullptr;
 
 // a * b mod n for a, b < n < 2^127
@@ -5065,7 +5071,15 @@ bool OpenCL::RunSieveLaunches(unsigned int chunkBegin, unsigned int chunkEnd, un
 			CL_CHECKED_CALL(clSetKernelArg, P().mySieveLaunchDone, 7, sizeof(expectedDone), &expectedDone);
 			if (!(testSkipDone && (P().mySieveStatLaunches == testSkipDone)))
 			{
+#ifdef AMICABLE_SIEVE_EXPLICIT_ORDER
+				const size_t one = 1;
+				cl_event done = nullptr;
+				CL_CHECKED_CALL(clEnqueueNDRangeKernel, P().myQueue, P().mySieveLaunchDone, 1, nullptr, &one, &one, 0, nullptr, &done);
+				CL_CHECKED_CALL(clEnqueueBarrierWithWaitList, P().myQueue, 1, &done, nullptr);
+				CL_CHECKED_CALL(clReleaseEvent, done);
+#else
 				CL_CHECKED_CALL(clEnqueueTask, P().myQueue, P().mySieveLaunchDone, 0, nullptr, nullptr);
+#endif
 			}
 			CL_CHECKED_CALL(clFlush, P().myQueue);
 			if (e1) sieveEvents.push_back(e1);
