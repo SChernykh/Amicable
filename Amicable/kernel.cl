@@ -2384,12 +2384,12 @@ void SaveCounter(__global uint* phase2_numbers_count)
 	}
 }
 
-// Sets the first count uints of buf to value (OpenCL::FillUint). clEnqueueFillBuffer is broken on Apple's OpenCL
-__kernel void FillUint(__global uint* buf, const uint value, const uint count)
+// Sets count uints of buf from offset on to value (OpenCL::FillUint). clEnqueueFillBuffer is broken on Apple's OpenCL
+__kernel void FillUint(__global uint* buf, const uint value, const uint count, const uint offset)
 {
 	for (uint i = get_global_id(0); i < count; i += get_global_size(0))
 	{
-		buf[i] = value;
+		buf[offset + i] = value;
 	}
 }
 

@@ -272,7 +272,7 @@ private:
 	bool WaitForQueue(cl_command_queue queue, cl_event event);
 	bool GetCounter(cl_command_queue queue, cl_mem buf, unsigned int &counter);
 	bool ResetCounter(cl_command_queue queue, cl_mem buf);
-	bool FillUint(cl_mem buf, cl_uint value, cl_uint count);
+	bool FillUint(cl_mem buf, cl_uint value, cl_uint count, cl_uint offset = 0);
 	bool CopyNumbers(cl_mem src, cl_uint srcOffset, cl_mem dst, cl_uint dstOffset, cl_uint count, cl_event* event = nullptr);
 	bool GetAndResetCounter(cl_command_queue queue, cl_mem buf, unsigned int &counter);
 	bool GetAndResetCounter(cl_command_queue queue, cl_mem buf, num64 &counter);

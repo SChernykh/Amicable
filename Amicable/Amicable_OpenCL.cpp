@@ -1732,8 +1732,8 @@ bool OpenCL::ResetCounter(cl_command_queue queue, cl_mem buf)
 	return true;
 }
 
-// Sets the first count uints of buf to value, on the queue of pipeline P() (kernel.cl: FillUint)
-bool OpenCL::FillUint(cl_mem buf, cl_uint value, cl_uint count)
+// Sets count uints of buf from offset on to value, on the queue of pipeline P() (kernel.cl: FillUint)
+bool OpenCL::FillUint(cl_mem buf, cl_uint value, cl_uint count, cl_uint offset)
 {
 	if (count == 0)
 	{
@@ -1741,7 +1741,7 @@ bool OpenCL::FillUint(cl_mem buf, cl_uint value, cl_uint count)
 	}
 	// (a multiple of 256, so that the runtime can choose a usual work-group size for any count; the kernel loops up to count)
 	const size_t globalSize = std::min<size_t>((static_cast<size_t>(count) + 255) / 256 * 256, size_t(1) << 20);
-	CL_CHECKED_CALL(setKernelArguments, P().myFillUint, buf, value, count);
+	CL_CHECKED_CALL(setKernelArguments, P().myFillUint, buf, value, count, offset);
 	CL_CHECKED_CALL(clEnqueueNDRangeKernel, P().myQueue, P().myFillUint, 1, nullptr, &globalSize, nullptr, 0, nullptr, nullptr);
 	return true;
 }
@@ -3096,7 +3096,12 @@ bool OpenCL::RunPhase3(unsigned int phase3_numbers_buf_count, int firstIteration
 
 		if (phase3_numbers_buf_count2 < myPhase2MaxNumbersCount)
 		{
-			CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, phase3_buffers[phase3_iteration & 1], CL_FALSE, phase3_numbers_buf_count2 * sizeof(num64) * 4, std::min(static_cast<unsigned int>(phase3_workGroupSize), myPhase2MaxNumbersCount - phase3_numbers_buf_count2) * sizeof(num64) * 4, ourZeroBuf, 0, nullptr, nullptr);
+			const cl_uint uintsPerNumber = sizeof(num64) * 4 / sizeof(cl_uint);
+			const cl_uint padding = std::min(static_cast<unsigned int>(phase3_workGroupSize), myPhase2MaxNumbersCount - phase3_numbers_buf_count2);
+			if (!FillUint(phase3_buffers[phase3_iteration & 1], 0, padding * uintsPerNumber, phase3_numbers_buf_count2 * uintsPerNumber))
+			{
+				return false;
+			}
 		}
 
 		const unsigned int max_size_phase3 = GetMaxPhaseSize(phase3_numbers_buf_count2, myPhase1MaxKernelSize / 16);
@@ -3160,11 +3165,15 @@ bool OpenCL::RunPhase3(unsigned int phase3_numbers_buf_count, int firstIteration
 			CL_CHECKED_CALL(clEnqueueNDRangeKernel, P().myQueue, P().myCheckPairPhase3, 1, nullptr, &globalSizePhase3, &phase3_workGroupSize, 0, nullptr, nullptr);
 		}
 
-		// The blocking read of the counter waits for the launches (in-order queue), the reset doesn't block (ourZeroBuf is static; the
-		// padding above doesn't either). WaitForQueue polls with sleeps of 0.5 ms: with it and three blocking calls, every iteration took
-		// ~1 ms more than its kernels (k4: ~1600 iterations, most of them with ~0.1 ms of GPU work).
+		// The blocking read of the counter waits for the launches (in-order queue), the reset doesn't block. WaitForQueue polls with
+		// sleeps of 0.5 ms: with it and three blocking calls, every iteration took ~1 ms more than its kernels (k4: ~1600 iterations,
+		// most of them with ~0.1 ms of GPU work). The reset and the padding above are kernels, not host writes: with the non-blocking
+		// host write here, Intel GPUs reported counts of 1-2x the buffer, as if the reset had not happened.
 		CL_CHECKED_CALL(clEnqueueReadBuffer, P().myQueue, P().myPhase3_numbers_count_buf, CL_TRUE, 0, sizeof(phase3_numbers_buf_count2), &phase3_numbers_buf_count2, 0, nullptr, nullptr);
-		CL_CHECKED_CALL(clEnqueueWriteBuffer, P().myQueue, P().myPhase3_numbers_count_buf, CL_FALSE, 0, sizeof(phase3_numbers_buf_count2), ourZeroBuf, 0, nullptr, nullptr);
+		if (!FillUint(P().myPhase3_numbers_count_buf, 0, 1))
+		{
+			return false;
+		}
 		if (!CheckCountFromGPU("Phase 3", phase3_numbers_buf_count2, myPhase2MaxNumbersCount))
 		{
 			return false;
