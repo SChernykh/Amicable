@@ -70,6 +70,8 @@ void SearchRangeSieve(num128 M0, num128 sumM0, const num64* M0_primes, const uns
 // The tier of the last call of SearchRangeSieve in this thread, and the share of its time spent on the survivors (IsPrime,
 // CheckSurvivor)
 void RangeSieveLastCall(int& tier, double& checkShare);
+// MODEL TIER: the tier for the next chunk of the same range from the cost model (-1: keep)
+int RangeSieveChooseNextTier();
 
 // Self-tests (used by "/test")
 bool TestRangeSieve();

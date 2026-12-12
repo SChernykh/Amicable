@@ -722,21 +722,11 @@ void RangeGen::SearchSharedChunk(const RangeData& r, unsigned int is_over_abunda
 {
 	SearchRangeSieve(r, p_lo, p_hi, is_over_abundant_mask, num_primes, tier);
 
-	int tierUsed;
-	double checkShare;
-	RangeSieveLastCall(tierUsed, checkShare);
-	if (tierUsed < 0)
+	// MODEL TIER: the sieve depth of the next chunk from the cost model (the measured per-chunk costs)
+	int next = RangeSieveChooseNextTier();
+	if (next < 0)
 	{
 		return;
-	}
-	int next = tierUsed;
-	if ((checkShare > 0.40) && (next < 5))
-	{
-		++next;
-	}
-	else if ((checkShare < 0.10) && (next > 2))
-	{
-		--next;
 	}
 	EnterCriticalSection(&lock);
 	if (sharedRanges[slot].inUse && (sharedRanges[slot].id == id))

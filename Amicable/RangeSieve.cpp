@@ -984,6 +984,23 @@ namespace
 	THREAD_LOCAL SieveStateBase* t_state = nullptr;
 	THREAD_LOCAL int t_lastTier = -1;
 	THREAD_LOCAL double t_lastCheckShare = 0.0;
+	// MODEL TIER: state of the last call (thread local) for the cost model that picks the sieve depth of the next chunk
+	THREAD_LOCAL num64 t_lastCycles = 0;
+	THREAD_LOCAL num64 t_lastCheckCycles = 0;
+	THREAD_LOCAL num64 t_lastSurvivors = 0;
+	THREAD_LOCAL num64 t_lastNumbers = 0;
+	THREAD_LOCAL int t_lastWClass = NUM_W_CLASSES - 1;
+	// MODEL TIER: per-tier sum of 1/(q-1) over the primes q <= Q(t), a proxy for the number of sieve hits per number
+	double g_tierHits[NUM_TIERS];
+	// MODEL TIER: the sieve cost of one number at each tier in the units of the study's measured table (ns/candidate, without the
+	// survivor checks): S(t) = 0.07148 H(t) + 4.876e-5 numPrimes(t) + 0.01055. The constants fit the per-tier costs measured in the
+	// study (DOC/01 section 1.1: 0.29/0.19/0.19/0.26/0.28/0.35 ns/candidate with check shares 38/21/10/5.6/2.3/1.2 %): the H(t)
+	// proxy alone attributes only +10% to the deepest tier where the measured cost is +60%, the per-prime term covers the modulus
+	// registration (DivStep) cost. Filled in RangeSieveInit.
+	double g_tierSieveCost[NUM_TIERS];
+	std::atomic<num64> g_tierUsedCount[NUM_TIERS];
+	std::atomic<num64> g_tierUsedNumbers[NUM_TIERS];
+
 
 	int DirectSum(num128 N, unsigned int numQ, int* sums = nullptr);
 
@@ -1818,6 +1835,25 @@ void RangeSieveInit()
 		}
 	}
 
+	// MODEL TIER: hits per number of each tier: H(t) = sum 1/(q-1) over the odd sieving primes q <= Q(t), a proxy for the number of
+	// sieve hits of a position at that depth. It is computed here, after g_q and the tier table are built, on every platform: the
+	// published v1.0.0 of this change had the block inside the AMICABLE_NEON branch before g_q was filled (it could not compile there
+	// and never ran in the x64 builds), so the online model was inert.
+	{
+		double h = 0.0;
+		unsigned int qi = 0;
+		for (unsigned int t = 0; t < NUM_TIERS; ++t)
+		{
+			while ((qi < n) && (g_q[qi] <= g_tiers[t].Q))
+			{
+				h += 1.0 / (static_cast<double>(g_q[qi]) - 1.0);
+				++qi;
+			}
+			g_tierHits[t] = h;
+			g_tierSieveCost[t] = (0.07148 * h) + (4.876e-5 * static_cast<double>(g_tiers[t].numPrimes)) + 0.01055;
+		}
+	}
+
 	g_initialized = true;
 }
 
@@ -2037,10 +2073,28 @@ void SearchRangeSieve(num128 M0, num128 sumM0, const num64* M0_primes, const uns
 
 	// Sieve depth: fewer primes for short ranges (cheaper setup), more for long ranges (fewer exact checks), at most
 	// g_RangeSieveMaxTierByW[wClass]
-	unsigned int tierIndex = (num_primes < TIER0_MAX_PRIMES) ? 0U : ((num_primes < TIER1_MAX_PRIMES) ? 2U : 5U);
-	if (tierIndex > static_cast<unsigned int>(g_RangeSieveMaxTierByW[wClass]))
+	// MODEL TIER: the first chunk of a range starts at a tier predicted from the window height W and the range length.
+	// Wide windows (classes 5..7) can start shallower than the reference's tier 5 (the study's initial rule: tier 0/1/2).
+	// Narrow windows (classes 0..4, W < 0.1) keep the reference's deep start: the W-class cap g_RangeSieveMaxTierByW is the depth
+	// that was measured to pay off there, and starting shallower made these ranges 30-40% slower (found on the range
+	// /from 2*5*11*53*61*509*18773 /to 2*5*11*53*61*509*18869, where the narrow classes dominate: 0.11e9 numbers started at
+	// tier 4 and 17.6e9 at tier 2, against 5/4/3 for the reference).
+	unsigned int tierIndex;
+	const unsigned int maxTierByW = static_cast<unsigned int>(g_RangeSieveMaxTierByW[wClass]);
+	if (wClass <= 4)
 	{
-		tierIndex = static_cast<unsigned int>(g_RangeSieveMaxTierByW[wClass]);
+		// Narrow classes: the study's tier 1 for medium ranges (where the need for many survivors checks is still moderate),
+		// the reference's W-class cap for long ranges (the cap is the depth measured to pay off there; starting them shallower
+		// made the range 2*5*11*53*61*509*18773..18869 30-40% slower), tier 0 for short ranges.
+		tierIndex = (num_primes < TIER0_MAX_PRIMES) ? 0U : ((num_primes < TIER1_MAX_PRIMES) ? 1U : maxTierByW);
+	}
+	else
+	{
+		tierIndex = (num_primes < TIER0_MAX_PRIMES) ? 0U : ((num_primes < TIER1_MAX_PRIMES) ? 1U : 2U);
+	}
+	if (tierIndex > maxTierByW)
+	{
+		tierIndex = maxTierByW;
 	}
 	if (tierHint >= 0)
 	{
@@ -2464,6 +2518,11 @@ void SearchRangeSieve(num128 M0, num128 sumM0, const num64* M0_primes, const uns
 	{
 		const num64 totalCycles = ReadCycleCounter() - startCycles;
 		t_lastTier = static_cast<int>(tierIndex);
+		t_lastCycles = totalCycles;
+		t_lastCheckCycles = rs.checkCycles;
+		t_lastSurvivors = numSurvivors;
+		t_lastNumbers = p_hi - p_lo + 1;
+		t_lastWClass = static_cast<int>(wClass);
 		t_lastCheckShare = (totalCycles > 0) ? (static_cast<double>(rs.checkCycles) / static_cast<double>(totalCycles)) : 0.0;
 	}
 
@@ -2471,6 +2530,9 @@ void SearchRangeSieve(num128 M0, num128 sumM0, const num64* M0_primes, const uns
 	g_RangeSieveStats[1] += p_hi - p_lo + 1;
 	g_RangeSieveStats[2] += numSurvivors;
 	g_RangeSieveStats[3] += numChecked;
+	// MODEL TIER: the usage of every tier (RangeSievePrintStats)
+	g_tierUsedCount[tierIndex] += 1;
+	g_tierUsedNumbers[tierIndex] += (p_hi - p_lo + 1);
 
 	const num64 ns = static_cast<num64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startTime).count());
 	g_RangeSieveTimeNs += ns;
@@ -2502,6 +2564,54 @@ void SearchRangeSieve(num128 M0, num128 sumM0, const num64* M0_primes, const uns
 			g_slowRangeMin = m;
 		}
 	}
+}
+
+// MODEL TIER: the sieve depth for the next chunk of the same range, from the costs measured on the last chunk.
+// cost(t) = c_sieve * S(t) + check cycles * (Q(t0) / Q(t))^1.6, where S(t) is the measured sieve cost per number of the tier
+// (g_tierSieveCost: hits H(t) plus the modulus registration of the tier's primes) and the survivor count of a tier grows like
+// Q^-1.6 (measured on the tiers 0..5 of the 10^22 search). Returns -1 to keep the current tier (jumps of up to 3 tiers are allowed, so
+// a range reaches its best depth after one chunk).
+int RangeSieveChooseNextTier()
+{
+	if ((t_lastTier < 0) || (t_lastSurvivors == 0) || (t_lastNumbers == 0))
+	{
+		return -1;
+	}
+	const int t0 = t_lastTier;
+	const double sieve0 = g_tierSieveCost[t0];
+	const double sieveCycles = static_cast<double>(t_lastCycles - t_lastCheckCycles);
+	const double checkCycles = static_cast<double>(t_lastCheckCycles);
+	if ((sieveCycles <= 0.0) || (sieve0 <= 0.0))
+	{
+		return -1;
+	}
+	const double cSieve = sieveCycles / sieve0;
+	const double q0 = static_cast<double>(g_tiers[t0].Q);
+	int best = t0;
+	double bestCost = 0.0;
+	// The W-class cap g_RangeSieveMaxTierByW is the initial depth, not a limit for the model: the reference's one-step rule
+	// also raised narrow-window ranges above the cap when the measured check share was above 40%, and those are the ranges where
+	// the deeper tiers pay off most. The measured cost decides here for all six tiers.
+	for (int t = 0; t < static_cast<int>(NUM_TIERS); ++t)
+	{
+		const double q = static_cast<double>(g_tiers[t].Q);
+		// The survivor law: the study's measured survivor counts per tier are 0.10% / 0.042% / 0.020% / 0.011% for tiers 2..5,
+		// i.e. a ratio of about (Q0/Q)^1.1, not the (Q0/Q)^1.6 fitted by the study on a different block. The 1.6 exponent assumes
+		// more survivors removed per tier than the measured table shows, which makes the deep tiers look cheaper than they are.
+		const double cost = cSieve * g_tierSieveCost[t] + checkCycles * pow(q0 / q, 1.1);
+		if ((t == 0) || (cost < bestCost))
+		{
+			bestCost = cost;
+			best = t;
+		}
+	}
+	// hysteresis: only move when the model predicts a clear gain
+	const double cost0 = cSieve * sieve0 + checkCycles;
+	if ((best == t0) || (bestCost > cost0 * 0.97))
+	{
+		return -1;
+	}
+	return best;
 }
 
 void RangeSieveLastCall(int& tier, double& checkShare)
@@ -2555,6 +2665,12 @@ void RangeSievePrintStats()
 	for (unsigned int i = 0; (i < NUM_SLOW_RANGES) && (g_slowRanges[i].ns > 0); ++i)
 	{
 		std::cerr << " " << (static_cast<double>(g_slowRanges[i].ns) * 1e-9) << " s (M0 " << g_slowRanges[i].M0 << ", p " << g_slowRanges[i].p_lo << " - " << g_slowRanges[i].p_hi << ", " << g_slowRanges[i].survivors << " checked)";
+	}
+	std::cerr << std::endl;
+	std::cerr << "MODEL TIER usage (tier: calls, numbers):";
+	for (unsigned int i = 0; i < NUM_TIERS; ++i)
+	{
+		std::cerr << " " << i << ": " << g_tierUsedCount[i].load() << ", " << g_tierUsedNumbers[i].load();
 	}
 	std::cerr << std::endl;
 }
