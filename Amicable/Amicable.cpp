@@ -388,6 +388,11 @@ int main(int argc, char* argv[])
 				g_SieveConfig.tierMinPrimes[k] = values[k];
 			}
 		}
+		// The MODEL-TIER cost model (opt-in): the tier from measured survivor rates instead of the static rule, and the per-tier statistics
+		if (strcmp(argv[i], "/sieve_tier_model") == 0)
+		{
+			g_SieveTierModel = true;
+		}
 	}
 
 	if (g_RunTests)

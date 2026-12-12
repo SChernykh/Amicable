@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -66,6 +67,52 @@ enum SieveGPUParams
 // Status word of a launch before SieveLaunchDone (which never writes it)
 const unsigned int SieveLaunchNotRun = 0xFFFFFFFFU;
 
+// W classes of the survivor rate estimates (see SieveWClass): the breaks of the rate table of the launch sizing
+enum { SieveNumWClasses = 7 };
+
+// Class of the window height W above the known part (the breaks of the measured survivor rates)
+inline unsigned int SieveWClass(double W)
+{
+	if (W < 0.0)
+	{
+		return SieveNumWClasses - 1; // (W = -1: the large primes stage)
+	}
+	const double bounds[SieveNumWClasses - 1] = { 1e-4, 1e-3, 3e-3, 1e-2, 3e-2, 0.1 };
+	unsigned int c = 0;
+	while ((c < SieveNumWClasses - 1) && (W >= bounds[c]))
+	{
+		++c;
+	}
+	return c;
+}
+
+// The cost model of the sieve depth ("MODEL-TIER", see ChooseTier): choose the tier from the estimated work of a range, not only from
+// the number of its primes. The survivor rate of a tier is measured online: a launch holds chunks of one tier (ProcessSieveBatch orders
+// them that way), so its positions and survivors (from SieveLaunchDone) measure the rate of that tier. The rates are mathematical
+// properties of the range and the tier (the window of the fixed-point sum), not of the GPU, so they carry over to every device. They
+// depend on the W class of the range (the survivor rate table of the launch estimates), so they are measured per W class, and a range
+// is only compared with rates of its own class.
+struct SieveTierRates
+{
+	void Reset();
+	void Add(unsigned int tier, unsigned int wclass, num64 positions, num64 survivors);
+	// Survivors per position measured for a tier and W class; -1 if there are too few positions measured yet
+	double Rate(unsigned int tier, unsigned int wclass) const;
+	// Aggregate over the W classes (the statistics)
+	double Rate(unsigned int tier) const;
+	num64 Positions(unsigned int tier, unsigned int wclass) const;
+
+private:
+	enum { MinPositions = 1 << 18 }; // (a rate from fewer positions may be far from the final one)
+	std::atomic<num64> myPositions[SieveMaxTiers][SieveNumWClasses] = {};
+	std::atomic<num64> mySurvivors[SieveMaxTiers][SieveNumWClasses] = {};
+};
+
+// The cost model of the sieve depth ("MODEL-TIER"): true ("/sieve_tier_model") = ChooseTier uses the cost model once the survivor rates
+// are measured, and the launches are ordered by tier to measure them; false (default) = the static rule and the launch construction of
+// the upstream code, with no measurement overhead
+extern bool g_SieveTierModel;
+
 // Fixed-point scale of the sums: 2^26 per unit of natural logarithm
 #define SIEVE_FX 67108864.0
 
@@ -101,7 +148,12 @@ public:
 	// Chooses the tier for a range with the given (estimated) number of primes. With W >= 0 (height of the window above the known
 	// part, see RangeReduction), the last tier (largest Q) is only used for ranges with W < cfg.highTierW: they have many
 	// survivors (the window contains every N whose cofactor has no small prime factors), which a larger Q reduces.
-	unsigned int ChooseTier(num64 numPrimes, double W = -1.0) const;
+	// MODEL-TIER: with numPositions > 0 and measured tier survivor rates (rates != nullptr), the tier is the cheapest of the allowed
+	// ones by the cost model (setup + sieve hits + survivor checks); the static rule is kept as the prior and hysteresis: the model must
+	// predict at least a 3% gain over the static choice.
+	unsigned int ChooseTier(num64 numPrimes, double W = -1.0, num64 numPositions = 0, const SieveTierRates* rates = nullptr) const;
+	// The tier of the static rule of the record's reference (the prior of the cost model; /sieve_tier_min and /sieve_high_w)
+	unsigned int StaticTier(num64 numPrimes, double W) const;
 
 	// Fills a range record (SieveRangeStride ulongs) for M0 given by its factorization (primes don't have to be sorted), for
 	// p in [p_lo, p_hi]. Returns false if the range can't be sieved on the GPU (p_hi >= 2^37).
@@ -164,6 +216,10 @@ private:
 public:
 	double myMaxWarpLoad = 0.0;             // estimated sieve work per segment of the busiest warp and of an average warp (last tier)
 	double myAvgWarpLoad = 0.0;
+	// MODEL-TIER: the data of the cost model of the tiers (see ChooseTier): the hit proxy H(t) = sum 1/(q-1) over the sieving primes
+	// q <= Q(t), and the estimated setup work of one chunk (modulus roots and task registers, in the units of SieveGPU.cpp)
+	double myTierHits[SieveMaxTiers] = {};
+	double myTierSetupUnits[SieveMaxTiers] = {};
 };
 
 // Known amicable pairs of the first stage (m = M0 * p, p = largest prime factor of m with exponent 1, p <= MainPrimeTableBound,

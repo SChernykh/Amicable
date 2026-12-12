@@ -233,6 +233,16 @@ OpenCL::OpenCL(const char* preferences)
 {
 	SetKernelSize(21);
 
+	// MODEL-TIER: the online tier measurements of this run
+	mySieveTierRates.Reset();
+	for (unsigned int t = 0; t < SieveMaxTiers; ++t)
+	{
+		mySieveTierCalls[t].store(0);
+		mySieveTierNumbers[t].store(0);
+		mySieveTierPositions[t].store(0);
+		mySieveTierChunks[t].store(0);
+	}
+
 	myRanges.reserve(myMaxRangesCount);
 	myLookupTable.reserve(myMaxLookupTableSize);
 	myFoundPairs.reserve(8192);
@@ -1158,6 +1168,54 @@ bool OpenCL::Run(int argc, char* argv[], char* startFrom, char* stopAt, unsigned
 		std::cerr << "Sieve: " << mySieveStatRanges << " ranges, " << P().mySieveStatChunks << " chunks, " << P().mySieveStatPositions << " positions, " << P().mySieveStatSurvivors << " survivors (" << ((P().mySieveStatPositions > 0) ? (P().mySieveStatSurvivors * 100.0 / P().mySieveStatPositions) : 0.0) << "%), " << P().mySieveStatBatches << " batches, " << P().mySieveStatTime << " seconds in batches, " << P().mySieveStatPhase2 << " numbers in phase 2, " << P().mySieveStatOverflows << " overflows" << std::endl;
 		std::cerr << "Host cycles (1e9): range preparation " << g_HostCycles[0] * 1e-9 << " (" << g_SieveThreads << " helper threads; reduction " << g_HostCycles[1] * 1e-9 << ", PrepareRange " << g_HostCycles[2] * 1e-9 << ", EstimatePrimes " << g_HostCycles[4] * 1e-9 << "), main thread: RangeGen::Iterate " << g_HostCycles[3] * 1e-9 << ", CommitSieveRange " << g_HostCycles[6] * 1e-9 << " (AddSieveRangeRecord " << g_HostCycles[5] * 1e-9 << "), waiting for the helpers " << g_HostCycles[7] * 1e-9 << std::endl;
 		std::cerr << "Sieve launches: " << P().mySieveStatLaunches << " launches in " << P().mySieveStatRounds << " rounds, " << P().mySieveStatLaunchedPositions << " positions sieved (" << ((P().mySieveStatPositions > 0) ? (static_cast<double>(P().mySieveStatLaunchedPositions) / P().mySieveStatPositions) : 0.0) << " x)" << std::endl;
+		if (g_SieveTierModel)
+		{
+			// MODEL-TIER: the usage of every tier and its measured survivor rate (the input of the cost model)
+			std::cerr << "MODEL-TIER switches (shallower/deeper than the static rule): " << mySieveTierSwitchesDown.load() << " / " << mySieveTierSwitchesUp.load() << std::endl;
+			std::cerr << "MODEL-TIER usage (tier: ranges, numbers, positions, chunks, measured survivors/position):";
+			for (unsigned int t = 0; t < mySieve.cfg.numTiers; ++t)
+			{
+				const double rate = mySieveTierRates.Rate(t);
+				std::cerr << " " << t << ": " << mySieveTierCalls[t].load() << ", " << mySieveTierNumbers[t].load() << ", " << mySieveTierPositions[t].load() << ", " << mySieveTierChunks[t].load() << ", ";
+				if (rate >= 0.0)
+				{
+					std::cerr << std::setprecision(5) << rate;
+				}
+				else
+				{
+					std::cerr << "-";
+				}
+				std::cerr << std::setprecision(3);
+			}
+			std::cerr << std::endl;
+			if (g_SieveProfile)
+			{
+				// (the measured rates per W class: the cost model compares a tier only with rates of the class of the range)
+				std::cerr << "MODEL-TIER rates by W class:";
+				for (unsigned int t = 0; t < mySieve.cfg.numTiers; ++t)
+				{
+					std::cerr << " tier " << t << ":";
+					for (unsigned int w = 0; w < SieveNumWClasses; ++w)
+					{
+						const num64 positions = mySieveTierRates.Positions(t, w);
+						if (positions > 0)
+						{
+							const double rate = mySieveTierRates.Rate(t, w);
+							std::cerr << " w" << w << " " << positions << "/";
+							if (rate >= 0.0)
+							{
+								std::cerr << std::setprecision(4) << rate << std::setprecision(3);
+							}
+							else
+							{
+								std::cerr << "few";
+							}
+						}
+					}
+				}
+				std::cerr << std::endl;
+			}
+		}
 		if (g_SieveProfile)
 		{
 			std::cerr << "Sieve profile: " << P().mySieveStatSieveKernelTime << " seconds in SieveRanges, " << P().mySieveStatCheckKernelTime << " seconds in CheckSieveSurvivors, " << P().mySieveStatBandKernelTime << " seconds in SieveBand (" << P().mySieveStatBandChunks << " chunks), " << P().mySieveStatPhase2Sorts << " sorted phase 2 runs" << std::endl;
@@ -3468,6 +3526,9 @@ bool OpenCL::InitSieve(cl_device_id /*device*/, num64 localMemSize, num64 maxWor
 	// ExpectedSum (self-tests) applies the kill in the last tier
 	mySieve.killQMax = g_SieveKill ? SieveKillQMax : 0;
 
+	// MODEL-TIER: (re)start the online measurements of the survivor rates of the tiers
+	mySieveTierRates.Reset();
+
 	unsigned long shift;
 	_BitScanReverse64(&shift, cfg.segJ);
 
@@ -3502,7 +3563,7 @@ bool OpenCL::InitSieve(cl_device_id /*device*/, num64 localMemSize, num64 maxWor
 	std::cerr << "Sieve: work-group size " << mySieve.cfg.wgSize << ", segment " << mySieve.cfg.segJ << " x 8 positions x 6 sub-sieves, " << mySieve.cfg.chunkSegments << " segments per chunk, " << mySieve.localMemSize << " bytes of local memory, tiers:";
 	for (unsigned int t = 0; t < mySieve.cfg.numTiers; ++t)
 	{
-		std::cerr << " Q=" << mySieve.cfg.tierQ[t] << " (" << mySieve.tierInfo[t * 8 + 1] << " moduli, " << mySieve.tierInfo[t * 8 + 2] << " tasks per work-item, ranges >= " << mySieve.cfg.tierMinPrimes[t] << " primes)";
+		std::cerr << " Q=" << mySieve.cfg.tierQ[t] << " (" << mySieve.tierInfo[t * 8 + 1] << " moduli, " << mySieve.tierInfo[t * 8 + 2] << " tasks per work-item, ranges >= " << mySieve.cfg.tierMinPrimes[t] << " primes, hit proxy " << std::setprecision(4) << mySieve.myTierHits[t] << std::setprecision(3) << ")";
 	}
 	std::cerr << ", estimated load of the busiest warp " << std::setprecision(3) << mySieve.myMaxWarpLoad / mySieve.myAvgWarpLoad << " x average" << std::endl;
 
@@ -4228,7 +4289,26 @@ void OpenCL::PrepareSieveRange(SieveRangeBlock& block, SieveRangeBlock::Range& r
 	}
 
 	const num64 tp0 = ReadCycleCounter();
-	const bool prepared = mySieve.PrepareRange(range.value, range.sum, primes, exponents, range.numFactors, range.p_lo, range.p_hi, mySieve.ChooseTier(static_cast<num64>(range.numPrimes), range.W), true, range.record);
+	// MODEL-TIER: the tier from the cost model (with the static rule as the prior); its measured current usage is kept for the statistics
+	const num64 numPrimes = static_cast<num64>(range.numPrimes);
+	const unsigned int tier = mySieve.ChooseTier(numPrimes, range.W, mySieve.NumPositions(range.p_lo, range.p_hi), &mySieveTierRates);
+	if (g_SieveTierModel)
+	{
+		const unsigned int staticTier = mySieve.StaticTier(numPrimes, range.W);
+		if (tier < staticTier)
+		{
+			mySieveTierSwitchesDown.fetch_add(1);
+		}
+		else if (tier > staticTier)
+		{
+			mySieveTierSwitchesUp.fetch_add(1);
+		}
+		mySieveTierCalls[tier].fetch_add(1);
+		mySieveTierNumbers[tier].fetch_add(static_cast<num64>(range.numPrimes + 0.5));
+		mySieveTierPositions[tier].fetch_add(mySieve.NumPositions(range.p_lo, range.p_hi));
+		mySieveTierChunks[tier].fetch_add(mySieve.NumChunks(range.p_lo, range.p_hi));
+	}
+	const bool prepared = mySieve.PrepareRange(range.value, range.sum, primes, exponents, range.numFactors, range.p_lo, range.p_hi, tier, true, range.record);
 	block.cycles[2] += ReadCycleCounter() - tp0;
 	if (!prepared)
 	{
@@ -4424,23 +4504,8 @@ namespace
 	// Expected survivors per position by the height W of the window above the known part of N (rough upper estimates from the
 	// typical work units: small W means a window that contains every N whose cofactor has no small prime factors). The launches are
 	// sized with them (times a factor measured in every round), so that a region with many survivors doesn't overflow the buffers.
-	const unsigned int SieveNumWClasses = 7;
+	// (SieveNumWClasses and SieveWClass are in SieveGPU.h: the MODEL-TIER rates are measured per W class)
 	const double SieveSurvivorRateByW[SieveNumWClasses] = { 0.5, 0.3, 0.01, 0.005, 0.003, 0.002, 0.001 };
-
-	unsigned int SieveWClass(double W)
-	{
-		if (W < 0.0)
-		{
-			return SieveNumWClasses - 1;
-		}
-		const double bounds[SieveNumWClasses - 1] = { 1e-4, 1e-3, 3e-3, 1e-2, 3e-2, 0.1 };
-		unsigned int c = 0;
-		while ((c < SieveNumWClasses - 1) && (W >= bounds[c]))
-		{
-			++c;
-		}
-		return c;
-	}
 }
 
 // Development aid (AMICABLE_TEST_BAND): the bitmap of SieveBand for the band chunks of a launch, compared with the host (num128 arithmetic)
@@ -4819,7 +4884,7 @@ bool OpenCL::RunSieveLaunches(unsigned int chunkBegin, unsigned int chunkEnd, un
 	auto chunkSurvivors = [this, &chunkPositions, batch](unsigned int c) -> double
 	{
 		const double positions = static_cast<double>(chunkPositions(c));
-		return batch ? (positions * SieveSurvivorRateByW[std::min(batch->chunks[c * 4 + 3], SieveNumWClasses - 1)]) : (positions * P().mySieveSurvivorRate);
+		return batch ? (positions * SieveSurvivorRateByW[std::min<unsigned int>(batch->chunks[c * 4 + 3], static_cast<unsigned int>(SieveNumWClasses - 1))]) : (positions * P().mySieveSurvivorRate);
 	};
 	auto chunkScale = [this, batch, &chunkGroup](unsigned int c) -> double
 	{
@@ -4829,6 +4894,17 @@ bool OpenCL::RunSieveLaunches(unsigned int chunkBegin, unsigned int chunkEnd, un
 	auto chunkBand = [batch](unsigned int c) -> unsigned int
 	{
 		return (batch && (batch->ranges[static_cast<size_t>(batch->chunks[c * 4]) * SieveRangeStride + 21] != 0)) ? 1U : 0U;
+	};
+	// MODEL-TIER: the tier of a chunk (ProcessSieveBatch orders the chunks so that a launch of the ranges stage holds one tier only, and
+	// its measured survivors then measure that tier; the large primes stage has one tier per launch)
+	auto chunkTier = [batch](unsigned int c) -> unsigned int
+	{
+		return batch ? (static_cast<unsigned int>(batch->ranges[static_cast<size_t>(batch->chunks[c * 4]) * SieveRangeStride + 12] >> 32) & 0xFFU) : 0U;
+	};
+	// MODEL-TIER: the W class of a chunk (the survivor rates are measured per tier and W class)
+	auto chunkWClass = [batch](unsigned int c) -> unsigned int
+	{
+		return batch ? std::min<unsigned int>(batch->chunks[c * 4 + 3], static_cast<unsigned int>(SieveNumWClasses - 1)) : 0U;
 	};
 	while (!todo.empty())
 	{
@@ -4874,7 +4950,7 @@ bool OpenCL::RunSieveLaunches(unsigned int chunkBegin, unsigned int chunkEnd, un
 				double expected = 0.0;
 				while ((c + n < r.second) && ((n == 0) || ((positions < (num64(1) << 31)) && (expected + chunkSurvivors(c + n) * chunkScale(c + n) < maxLaunchSurvivors) &&
 					(roundPhase2 + chunkPhase2(c, expected + chunkSurvivors(c + n) * chunkScale(c + n)) < roundBudget) && ((c + n < killChunks) == (c < killChunks)) &&
-					(chunkGroup(c + n) == chunkGroup(c)) && (nb + chunkBand(c + n) <= SieveMaxBandChunks))))
+					(chunkGroup(c + n) == chunkGroup(c)) && (!g_SieveTierModel || (chunkTier(c + n) == chunkTier(c))) && (nb + chunkBand(c + n) <= SieveMaxBandChunks))))
 				{
 					positions += chunkPositions(c + n);
 					expected += chunkSurvivors(c + n) * chunkScale(c + n);
@@ -5191,6 +5267,13 @@ bool OpenCL::RunSieveLaunches(unsigned int chunkBegin, unsigned int chunkEnd, un
 					donePositions += positions;
 					groupMeasured[group] += launchSurvivors;
 					groupExpected[group] += expected;
+					// MODEL-TIER: measure the survivor rate of the tier of this launch (a launch of the ranges stage holds chunks of one
+					// tier; the extra survivors p = 2, 3, 5 are not positions of the range, and an empty launch has no tier)
+					if (g_SieveTierModel && batch && (launches[i].second > launches[i].first))
+					{
+						const num64 extra = (i == 0) ? std::min<num64>(startCount, launchSurvivors) : 0;
+						mySieveTierRates.Add(chunkTier(launches[i].first), chunkWClass(launches[i].first), positions, static_cast<num64>(launchSurvivors) - extra);
+					}
 					if (launches[i].second > launches[i].first)
 					{
 						groupPredicted2[group] += chunkPhase2(launches[i].first, expected * chunkScale(launches[i].first));
@@ -5445,7 +5528,10 @@ bool OpenCL::ProcessSieveBatch(SieveBatch& batch)
 	// estimates (W class < 2 and the others, RunSieveLaunches: chunkGroup) together: a launch takes chunks of one kind only, and the
 	// groups alternated (3^10 unit 20: 3766 launches of 19 chunks per batch, a few us between two launches). The order is kept within
 	// each kind (the band entries of a launch must be sorted by range).
+	// MODEL-TIER: with the cost model, the other tiers follow in tier order, so that a launch holds chunks of one tier only: its survivors
+	// (from SieveLaunchDone) then measure the survivor rate of that tier. Without it, the upstream order is kept exactly.
 	unsigned int killChunks = 0;
+	if (!g_SieveTierModel)
 	{
 		std::vector<unsigned int> reordered;
 		reordered.reserve(batch.chunks.size());
@@ -5470,6 +5556,38 @@ bool OpenCL::ProcessSieveBatch(SieveBatch& batch)
 			{
 				killChunks = static_cast<unsigned int>(reordered.size() / 4);
 			}
+		}
+		batch.chunks.swap(reordered);
+	}
+	else
+	{
+		std::vector<unsigned int> reordered;
+		reordered.reserve(batch.chunks.size());
+		auto appendPass = [&](const bool killPass, const bool group0Pass, const int tierPass)
+		{
+			for (size_t c = 0; c < batch.chunks.size(); c += 4)
+			{
+				const unsigned int tier = static_cast<unsigned int>(batch.ranges[static_cast<size_t>(batch.chunks[c]) * SieveRangeStride + 12] >> 32) & 0xFFU;
+				const bool kill = P().mySieveRangesKill && (tier + 1 == mySieve.cfg.numTiers);
+				const bool group0 = (batch.chunks[c + 3] < 2);
+				if ((kill == killPass) && (group0 == group0Pass) && ((tierPass < 0) || (static_cast<unsigned int>(tierPass) == tier)))
+				{
+					reordered.insert(reordered.end(), batch.chunks.begin() + static_cast<std::ptrdiff_t>(c), batch.chunks.begin() + static_cast<std::ptrdiff_t>(c + 4));
+				}
+			}
+		};
+		if (P().mySieveRangesKill)
+		{
+			appendPass(true, true, -1);
+			appendPass(true, false, -1);
+		}
+		killChunks = static_cast<unsigned int>(reordered.size() / 4);
+		// (without the kill program the chunks of the last tier are sieved by the main program: all tiers in the tier passes)
+		const unsigned int numTierPasses = P().mySieveRangesKill ? (mySieve.cfg.numTiers - 1) : mySieve.cfg.numTiers;
+		for (unsigned int t = 0; t < numTierPasses; ++t)
+		{
+			appendPass(false, true, static_cast<int>(t));
+			appendPass(false, false, static_cast<int>(t));
 		}
 		batch.chunks.swap(reordered);
 	}

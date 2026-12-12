@@ -30,6 +30,15 @@ checking every number by trial division:
   for ranges with a narrow window, see `/sieve_high_w`). A higher tier is used
   automatically when the constant part of the sum would let too many numbers through.
 - `/sieve_high_w W` - the last tier only for ranges with a window narrower than W (default 0.03)
+- `/sieve_tier_model` - EXPERIMENTAL (MODEL-TIER): choose each range's tier from a cost model of the setup work, the sieve hits (the
+  `H(t) = sum 1/(q-1)` proxy) and the exact checks of the survivors, instead of the `/sieve_tier_min` thresholds alone. The survivor rates
+  of the tiers are measured online during the run, per tier and W class: the host orders the chunks of a batch so that a launch holds
+  chunks of one tier, and the survivors of the launch (`SieveLaunchDone`) give the rate of that tier. Another tier's rate is estimated
+  with the `Q^-1.6` law of the sieve-depth study; a tier must predict at least a 3% cost gain to replace the static rule (hysteresis).
+  The model switches only where its cost estimate beats the static tier; on the reference work units the static rule is already at the
+  estimated optimum and the model changes only ~5% of the ranges (the same survivors). The static rule and the launch construction are
+  unchanged without this option (the default, no measurement overhead). With it, the run prints the tier usage and the measured rates
+  (and with `/sieve_profile` the rates of every W class).
 - `/sieve_wg N` - work-group size of the sieve (default 1024; halved while it is above the device limit)
 - `/sieve_seg N` - positions per row in one segment, a power of 2 from 512 (smaller segments can't hold the task tables) to 4096 (default 1024; halved while it is above 32 positions
   per work-item or the local memory of the device is too small: 8 * N * 4 bytes + tables; 512 needs 29 KB)

@@ -8,6 +8,81 @@
 #include <cstdint>
 #include <cstring>
 
+// MODEL-TIER: the cost model is opt-in (/sieve_tier_model); without it the static tier rule and the launch construction are exactly the
+// upstream ones (no measurement overhead, identical batching)
+bool g_SieveTierModel = false;
+
+// MODEL-TIER: the cost model of the tier choice (ChooseTier). The units are seconds: the cost of a range is the sum of the setup work
+// of its chunks, the sieving (one loop iteration per hit, the proxy H(t) = sum 1/(q-1)) and the exact checks of the survivors. The
+// survivor rates of the tiers are measured online (SieveTierRates), so the dominant, workload-dependent term is a measurement; the
+// three constants below are the estimated costs of the other work, calibrated on the reference GPU (RTX PRO 500, 2026-12-12) from the
+// /sieve_profile kernel times (12 s in SieveRanges and 0.48 s in CheckSieveSurvivors for 2.8e11 positions and 1.4e8 survivors).
+namespace
+{
+	const double TierCostHit = 18.6e-12;        // one hit of one position (the SieveRanges time of the k1 unit / its hits)
+	const double TierCostCheck = 3.4e-9;        // one survivor (CheckSieveSurvivors and the phases 2-3 work it leads to)
+	const double TierCostModulus = 1.2e-7;      // the root of one modulus per work-item (SieveSetupModulus: powmod, divisions)
+	const double TierCostSlot = 4.0e-8;         // the task registers of one slot per work-item
+	const double TierCostChunkFixed = 5.0e-8;   // (the prime constants and the fixed part of the chunk setup)
+	const double TierHysteresis = 0.97;         // (the model must predict at least a 3% gain to leave the static tier)
+}
+
+void SieveTierRates::Reset()
+{
+	for (unsigned int t = 0; t < SieveMaxTiers; ++t)
+	{
+		for (unsigned int w = 0; w < SieveNumWClasses; ++w)
+		{
+			myPositions[t][w] = 0;
+			mySurvivors[t][w] = 0;
+		}
+	}
+}
+
+void SieveTierRates::Add(const unsigned int tier, const unsigned int wclass, const num64 positions, const num64 survivors)
+{
+	if ((tier < SieveMaxTiers) && (wclass < SieveNumWClasses))
+	{
+		myPositions[tier][wclass] += positions;
+		mySurvivors[tier][wclass] += survivors;
+	}
+}
+
+double SieveTierRates::Rate(const unsigned int tier, const unsigned int wclass) const
+{
+	if ((tier >= SieveMaxTiers) || (wclass >= SieveNumWClasses))
+	{
+		return -1.0;
+	}
+	const num64 n = myPositions[tier][wclass];
+	if (n < MinPositions)
+	{
+		return -1.0;
+	}
+	return static_cast<double>(mySurvivors[tier][wclass]) / static_cast<double>(n);
+}
+
+num64 SieveTierRates::Positions(const unsigned int tier, const unsigned int wclass) const
+{
+	return ((tier < SieveMaxTiers) && (wclass < SieveNumWClasses)) ? myPositions[tier][wclass].load() : 0;
+}
+
+double SieveTierRates::Rate(const unsigned int tier) const
+{
+	if (tier >= SieveMaxTiers)
+	{
+		return -1.0;
+	}
+	num64 positions = 0;
+	num64 survivors = 0;
+	for (unsigned int w = 0; w < SieveNumWClasses; ++w)
+	{
+		positions += myPositions[tier][w].load();
+		survivors += mySurvivors[tier][w].load();
+	}
+	return (positions >= MinPositions) ? (static_cast<double>(survivors) / static_cast<double>(positions)) : -1.0;
+}
+
 namespace
 {
 	const unsigned int W30[8] = { 1, 7, 11, 13, 17, 19, 23, 29 };
@@ -270,9 +345,13 @@ bool SieveGPUTables::Init(const SieveGPUConfig& config)
 	std::vector<unsigned int> tierNumPrimes(cfg.numTiers), tierNumModuli(cfg.numTiers), tierNumRowModuli(cfg.numTiers);
 	std::vector<unsigned int> modulusPrime;
 	std::vector<unsigned int> modulusPower;
+	// MODEL-TIER: the hit proxy H(t) = sum 1/(q-1) over the sieving primes q <= Q(t) (the expected hits of one position through the odd
+	// sieving primes; the 2-adic part is scanned, not sieved), computed while the modulus records of the primes are built
+	double tierHits = 0.0;
 	for (size_t i = 0; i < myPrimes.size(); ++i)
 	{
 		const unsigned int q = myPrimes[i];
+		tierHits += 1.0 / (static_cast<double>(q) - 1.0);
 		const unsigned int firstModulus = static_cast<unsigned int>(modRecs.size() / 4);
 		unsigned int numModuli = 0;
 		unsigned int maxPower = 1;
@@ -349,6 +428,7 @@ bool SieveGPUTables::Init(const SieveGPUConfig& config)
 				tierNumPrimes[t] = static_cast<unsigned int>(i + 1);
 				tierNumModuli[t] = static_cast<unsigned int>(modRecs.size() / 4);
 				tierNumRowModuli[t] = numRowModuli;
+				myTierHits[t] = tierHits;
 			}
 		}
 	}
@@ -631,6 +711,12 @@ bool SieveGPUTables::Init(const SieveGPUConfig& config)
 			}
 			std::cerr << std::endl;
 		}
+		// MODEL-TIER: the setup work of one chunk of this tier (the modulus roots are split over the work-items, the task registers are
+		// done by every work-item)
+		{
+			const unsigned int modulusRounds = (tierNumModuli[t] + cfg.wgSize - 1) / cfg.wgSize;
+			myTierSetupUnits[t] = modulusRounds * TierCostModulus + numSlots * TierCostSlot + TierCostChunkFixed;
+		}
 		if (t + 1 == cfg.numTiers)
 		{
 			myMaxWarpLoad = *std::max_element(warpLoad.begin(), warpLoad.end());
@@ -709,7 +795,7 @@ void SieveGPUTables::LoExtraTable(std::vector<int>& out) const
 	}
 }
 
-unsigned int SieveGPUTables::ChooseTier(num64 numPrimes, double W) const
+unsigned int SieveGPUTables::StaticTier(const num64 numPrimes, const double W) const
 {
 	const bool byW = (W >= 0.0) && (cfg.numTiers > 1);
 	const unsigned int n = byW ? (cfg.numTiers - 1) : cfg.numTiers;
@@ -718,11 +804,84 @@ unsigned int SieveGPUTables::ChooseTier(num64 numPrimes, double W) const
 	{
 		++t;
 	}
+	// A range with a narrow window has many survivors: the last tier (largest Q) is worth its kill program and setup
 	if (byW && (W < cfg.highTierW) && (numPrimes >= cfg.tierMinPrimes[cfg.numTiers - 1]))
 	{
 		t = cfg.numTiers - 1;
 	}
 	return t;
+}
+
+unsigned int SieveGPUTables::ChooseTier(num64 numPrimes, double W, num64 numPositions, const SieveTierRates* rates) const
+{
+	const bool byW = (W >= 0.0) && (cfg.numTiers > 1);
+	const bool narrowW = byW && (W < cfg.highTierW) && (numPrimes >= cfg.tierMinPrimes[cfg.numTiers - 1]);
+	const unsigned int staticTier = StaticTier(numPrimes, W);
+	if (!g_SieveTierModel || !rates || (numPositions < SievePositionsPerJ))
+	{
+		return staticTier;
+	}
+
+	// MODEL-TIER: choose the tier of the smallest estimated cost: the setup work of its chunks, the sieve hits (the H(t) proxy) and
+	// the exact checks of its survivors. The survivor rate of a tier is measured online per W class; the window heights and the range
+	// lengths of the classes differ too much for an extrapolation from another class, so a tier is only compared where its own rate was
+	// measured (the static tier is always the fallback).
+	const unsigned int wclass = SieveWClass(byW ? W : 0.0);
+	const double staticRate = rates->Rate(staticTier, wclass);
+	if (staticRate < 0.0)
+	{
+		return staticTier;
+	}
+
+	const num64 numJ = numPositions / SievePositionsPerJ;
+	const num64 segments = (numJ + cfg.segJ - 1) / cfg.segJ;
+	const num64 chunks = (segments + cfg.chunkSegments - 1) / cfg.chunkSegments;
+	const double positions = static_cast<double>(numPositions);
+
+	auto costOf = [&](const unsigned int t, const double rate) -> double
+	{
+		return positions * myTierHits[t] * TierCostHit + static_cast<double>(chunks) * myTierSetupUnits[t] + positions * rate * TierCostCheck;
+	};
+	const double staticCost = costOf(staticTier, staticRate);
+
+	// The survivor rate of another tier follows from the measured rate of the class with the Q^-1.6 law of the record (the window of
+	// the fixed-point sum narrows as rho(Q) shrinks). The rates of another tier measured on other ranges of the class are not used: the
+	// rate depends on the range length too (the window loExtra of the tier grows with the bit length of N), and a tier that the static
+	// rule gives to the short ranges of a class has a misleading rate.
+	const double staticQ = static_cast<double>(cfg.tierQ[staticTier]);
+	// the last tier is only a candidate where the static rule uses it: it has the kill program and a much larger setup
+	const unsigned int numCandidates = narrowW ? cfg.numTiers : (cfg.numTiers - (byW ? 1 : 0));
+	unsigned int bestTier = staticTier;
+	double bestCost = staticCost;
+	for (unsigned int t = 0; t < numCandidates; ++t)
+	{
+		if (t == staticTier)
+		{
+			continue;
+		}
+		const double rate = staticRate * pow(staticQ / static_cast<double>(cfg.tierQ[t]), 1.6);
+		const double cost = costOf(t, rate);
+		if (cost < bestCost)
+		{
+			bestTier = t;
+			bestCost = cost;
+		}
+	}
+	// hysteresis: only leave the static tier when the model predicts a clear gain (as in the record's online model)
+	if ((bestTier != staticTier) && (bestCost > staticCost * TierHysteresis))
+	{
+		bestTier = staticTier;
+	}
+	if (DevEnv("AMICABLE_TIER_DEBUG"))
+	{
+		static std::atomic<unsigned int> debugCount(0);
+		if (debugCount.fetch_add(1) < 40)
+		{
+			std::cerr << "TIER DEBUG: positions " << numPositions << ", primes " << numPrimes << ", W " << W << ", class " << wclass
+				<< ", static " << staticTier << ", chosen " << bestTier << ", static rate " << staticRate << ", static cost " << staticCost << std::endl;
+		}
+	}
+	return bestTier;
 }
 
 namespace

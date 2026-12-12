@@ -412,6 +412,15 @@ private:
 	cl_mem mySieveWheelTabsBuf;
 	cl_mem mySieveModTaskIdxBuf;
 	cl_mem mySieveModTaskListBuf;
+	// MODEL-TIER: the survivor rates of the tiers measured in this run (a launch holds chunks of one tier, see RunSieveLaunches) and the
+	// number of ranges/numbers of every tier (the usage statistics of the cost model, written by the range preparation threads)
+	SieveTierRates mySieveTierRates;
+	mutable std::atomic<num64> mySieveTierCalls[SieveMaxTiers];
+	mutable std::atomic<num64> mySieveTierNumbers[SieveMaxTiers];
+	mutable std::atomic<num64> mySieveTierPositions[SieveMaxTiers];   // positions and chunks of the ranges prepared with each tier
+	mutable std::atomic<num64> mySieveTierChunks[SieveMaxTiers];
+	mutable std::atomic<num64> mySieveTierSwitchesDown = 0;   // MODEL-TIER: ranges the model gave a shallower tier than the static rule
+	mutable std::atomic<num64> mySieveTierSwitchesUp = 0;     // (a deeper one)
 	// band sieve (kernel_sieve.cl: SieveBand, kernel.cl: DecideByBand) for the ranges with W < SieveBandMaxW: record[21] = L0 | the index of
 	// the smallest prime of g in the band << 32, record[22] = the indexes in smallPrimes [begin, end) of the band (the primes in (L0, top],
 	// SetBandParameters), record[23] = W (float) | K0 << 32 for the end of the band of each chunk (BandEndForChunk)
