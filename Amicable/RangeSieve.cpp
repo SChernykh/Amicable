@@ -1129,6 +1129,13 @@ namespace
 		CheckCofactor(n1, t, n, numQ, band, p, R.sumM0 * (p + 1));
 	}
 
+	// DivStep: divide by the layout step with a compile-time divisor (a runtime divisor emits a hardware division; the setup is a
+	// significant part of the time of the short ranges). The quotient is identical for both layouts.
+	FORCEINLINE num64 DivStepConst(const num64 a, const unsigned int is210)
+	{
+		return is210 ? (a / 210) : (a / 30);
+	}
+
 	// Registers the modulus e for the layout s7 (cls: the constants of the rows)
 	template <unsigned int SEG> FORCEINLINE void AddModulusLayout(SieveState<SEG>& st, int (&cls)[8], const ModRoot& e, const num64 P0, const unsigned int s7)
 	{
@@ -1201,7 +1208,6 @@ namespace
 		}
 		x += P0;
 		num64 M = m;
-		const num64 step = s7 ? 210 : 30;
 		if (s7)
 		{
 			x += ((s7 + 7 - static_cast<unsigned int>(x % 7)) * INV7[m % 7] % 7) * m;
@@ -1211,7 +1217,7 @@ namespace
 		const unsigned int s = static_cast<unsigned int>(x % 30);
 		x += T0[u][s] * M;
 		unsigned int c = T0C[u][s];
-		const num64 j = (x - P0 - w[c]) / step;
+		const num64 j = DivStepConst(x - P0 - w[c], s7);
 		if (m < WHEEL_MOD_MAX)
 		{
 			// (16-bit steps: (6 M + 209) / step < 2^16)
@@ -1221,7 +1227,7 @@ namespace
 			{
 				const unsigned int cn = CN[u][c];
 				wm.row[i] = static_cast<unsigned short>(c * SEG_STRIDE);
-				wm.step[i] = static_cast<unsigned short>((DK[u][c] * M + w[c] - w[cn]) / step);
+				wm.step[i] = static_cast<unsigned short>(DivStepConst(DK[u][c] * M + w[c] - w[cn], s7));
 				c = cn;
 			}
 			wm.inc = inc;
@@ -1236,7 +1242,7 @@ namespace
 			{
 				const unsigned int cn = CN[u][c];
 				bm.row[i] = c * SEG_STRIDE;
-				bm.step[i] = (DK[u][c] * M + w[c] - w[cn]) / step;
+				bm.step[i] = DivStepConst(DK[u][c] * M + w[c] - w[cn], s7);
 				c = cn;
 			}
 			bm.inc = inc;
