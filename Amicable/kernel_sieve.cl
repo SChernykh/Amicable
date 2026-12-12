@@ -219,7 +219,10 @@ static void SieveSetupPrimeConst(
 			const int add = Tq[eg + 1] - Tq[eg];
 			for (uint c = 0; c < SIEVE_ROWS; ++c)
 			{
-				if (SIEVE_W30(c) % q == r)
+				// DIVSTEP: q is 3 or 5 here: the divisor is a compile-time constant, so the modulo is a multiply-shift (a modulo by a
+				// runtime variable is a hardware division on the GPU, as in the DivStep change of the 128-bit CPU branch)
+				const uint w30 = SIEVE_W30(c);
+				if (((q == 3) ? (w30 % 3u) : (w30 % 5u)) == r)
 				{
 					atomic_add(BASE + c, add);
 				}
@@ -328,8 +331,15 @@ static void SieveSetupModulus(
 		return;
 	}
 
-	// root: p == r (mod m)
-	const uint inv = SievePowMod(A1m, (m / q) * (q - 1) - 1, m, R);
+	// root: p == r (mod m); the exponent is phi(m) - 1 = q^(k-1) (q - 1) - 1. DIVSTEP: q^(k-1) is m / q with the divisor known from the
+	// modulus record: it is built with k - 1 multiplications instead of a hardware division (the same change as DivStep in the CPU branch:
+	// replace a division by a value known at layout time)
+	uint qk1 = 1;
+	for (uint i = 1; i < k; ++i)
+	{
+		qk1 *= q;
+	}
+	const uint inv = SievePowMod(A1m, qk1 * (q - 1) - 1, m, R);
 	const uint r = SieveMod32((B1m ? (m - B1m) : 0) * inv, m, R);
 
 	// p == r (mod m)  <=>  p - Pchunk == x (mod m)
